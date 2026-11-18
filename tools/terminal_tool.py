@@ -1188,11 +1188,19 @@ class _ApprovalVerdict:
 
 
 def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool) -> _ApprovalVerdict:
-    """Run the command guards; ``force`` skips them entirely.
+    """Run command guards; ``force`` skips only generic dangerous-pattern approval.
     Raises :class:`_Rejected` when the command may not run (denied, or pending
     gateway approval)."""
     if force:
-        return _ApprovalVerdict(approved_run=True)
+        from tools.approval import _floor_block
+        from tools.approval_policy.rules import human_only_match
+        from tools.approval_context import _get_approval_config
+        floor = _floor_block(command, sudo_guard=True)
+        required = human_only_match(command, _get_approval_config())
+        if floor is not None:
+            raise _Rejected(_error_json(floor.get("message", "Command refused by an unconditional floor")))
+        if required is None:
+            return _ApprovalVerdict(approved_run=True)
     approval = _check_all_guards(command, env_type, has_host_access=_docker_has_host_access(config))
     if not approval["approved"]:
         if approval.get("status") == "pending_approval":  # gateway ask mode

@@ -14,6 +14,7 @@ import shlex
 import time
 import uuid
 from tools import approval_context as _ctx
+from tools.approval_policy.rules import match_structural_rules, parse_deny_rule
 from tools.approval_ansi_c import expand_ansi_c_quotes
 from utils import unlink_files_older_than
 from tools.approval_detection import (
@@ -23,7 +24,9 @@ logger = logging.getLogger("tools.approval")
 
 
 def _match_user_deny_rule(command: str) -> str | None:
-    """Return the matching ``approvals.deny`` glob, or None. User-defined fnmatch
+    """Return a matching operator deny rule (glob or stable structural ID), or None.
+
+    Legacy fnmatch
     globs that block unconditionally — like the hardline floor, a match fires
     BEFORE the yolo / mode=off bypass ("never let the agent run this, even under
     yolo"). Case-insensitive, run over the same normalized/deobfuscated variants
@@ -33,15 +36,21 @@ def _match_user_deny_rule(command: str) -> str | None:
         deny_patterns = _ctx._get_approval_config().get("deny") or []
     except Exception:
         return None
+    if not isinstance(deny_patterns, list):
+        return "invalid approvals.deny policy"
+    try:
+        rules = tuple(parse_deny_rule(p) for p in deny_patterns if isinstance(p, dict))
+    except ValueError as error:
+        return str(error)
+    if any(not isinstance(p, (str, dict)) for p in deny_patterns):
+        return "invalid approvals.deny rule"
     globs = [p.strip() for p in deny_patterns if isinstance(p, str) and p.strip()]
-    if not globs:
-        return None
     for command_variant in _deny_command_variants(command):
         candidate = command_variant.lower().strip()
         for pattern in globs:
             if fnmatch.fnmatchcase(candidate, pattern.lower()):
                 return pattern
-    return None
+    return match_structural_rules(command, rules) if rules else None
 
 
 def _user_deny_block_result(pattern: str) -> dict:

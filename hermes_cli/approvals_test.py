@@ -4,7 +4,9 @@ Answers "what would the approval system do with this command?" WITHOUT running i
 or persisting anything. It composes the REAL runtime evaluators from ``tools.approval`` in the same
 order the runtime guard (``check_all_command_guards``) applies them:
 
-1. container-skip gate (isolated backends bypass all guards), 2. hardline blocklist (never
+Operator human-only matches first apply unconditional floors, then report one human approval
+regardless of bypass settings. Unmatched commands retain their ordinary evaluation order:
+1. container-skip gate (isolated backends bypass ordinary guards), 2. hardline blocklist (never
 bypassable, fires before yolo/off), 3. sudo-stdin guard (unconditional), 4. user ``approvals.deny``
 rules (fire before yolo/off), 5. yolo / ``approvals.mode: off`` bypass (which refuses a command
 the hardline scan could not read to the end: only a human may approve that), 6. permanent
@@ -50,6 +52,24 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
             "exit_code": _VERDICT_EXIT[verdict], "rule": rule, "detail": detail,
             "normalized_variants": variants,
         }
+
+    from tools.approval_policy.rules import human_only_match
+    required = human_only_match(command, approval_context._get_approval_config())
+    if required is not None:
+        # Reuse the runtime floor; do not call a prompt, guardian or prepared approval.
+        hardline, description = approval_detection.detect_hardline_command(command)
+        if hardline:
+            return result("hardline-deny", rule=description, detail="unconditional hardline floor")
+        sudo, sudo_description = approval_detection._check_sudo_stdin_guard(command)
+        if sudo:
+            return result("hardline-deny", rule=sudo_description, detail="unconditional sudo stdin floor")
+        from agent.runtime_self_protection import command_deletes_runtime
+        if command_deletes_runtime(command):
+            return result("hardline-deny", rule="runtime self-delete", detail="runtime interpreter must remain available")
+        denied = approval_floors._match_user_deny_rule(command)
+        if denied is not None or required == "invalid approvals.human_only policy":
+            return result("user-deny", rule=denied or required, detail="operator policy refuses this command")
+        return result("ask-approval", rule=required, detail="one native human approval required; bypass and cached grants do not apply")
 
     # 1. Isolated container backends skip every guard except the operator's approvals.deny
     #    (fires BEFORE the hardline floor at runtime).

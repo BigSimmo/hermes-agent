@@ -30,7 +30,7 @@ from tools.approval_context import (
 )
 from tools.approval_detection import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
-    detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
+    detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete,
 )
 from tools.approval_floors import (
     _command_matches_permanent_allowlist, _hardline_block_result, _matching_permanent_allowlist_entry, _match_user_deny_rule, _sudo_stdin_block_result,
@@ -40,6 +40,7 @@ from tools.approval_gateway_wait import _await_gateway_decision
 from tools.approval_provenance import allowlisted_result, preapproved_result
 from tools.approval_prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
 from tools.approval_smart import _smart_verdict
+from tools.approval_policy.rules import human_only_match, requires_manual_answer
 
 logger = logging.getLogger(__name__)
 
@@ -1013,7 +1014,7 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
 def _human_decision(spec: _GateSpec, *, command: str, description: str,
                     pattern_key: str, pattern_keys: list[str],
                     session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-                    is_ask: bool, smart: bool = False, pending_body=None) -> dict:
+                    is_ask: bool, smart: bool = False, pending_body=None, human_only: bool = False) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
@@ -1027,7 +1028,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     from agent.redact import redact_approval_display
 
     smart_denied = False
-    manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
+    manual_only = requires_manual_answer(pattern_keys, human_only)
     if smart and not manual_only:
         result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
                                            session_key, human_present=is_cli or is_gateway or is_ask)
@@ -1333,12 +1334,39 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
     return _user_deny_block(command)
 
 
+def _required_human_command(command: str, env_type: str, has_host_access: bool,
+                            description: str, approval_callback=None) -> dict:
+    """One native human answer, never an off-mode, guardian or cached pattern grant."""
+    blocked = _floor_block(command, sudo_guard=True)
+    if blocked is not None:
+        return blocked
+    if description == "invalid approvals.human_only policy":
+        return _user_deny_block_result(description)
+    from agent.terminal_approval_batch import consume_prepared_guard
+    prepared = consume_prepared_guard(command, env_type, has_host_access)
+    if prepared is not None:
+        if not prepared.get("approved") or prepared.get("user_approved"):
+            return prepared
+    callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
+    if not (is_cli or is_gateway or is_ask):
+        return _denied("BLOCKED: this operation requires one human approval; no approval surface is available.",
+                       pattern_key=description, description=description, outcome="blocked", noun="command")
+    return _human_decision(
+        _COMMAND_GATE, command=command, description=description, pattern_key=description,
+        pattern_keys=[description], session_key=get_current_session_key(), approval_callback=callback,
+        is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask, human_only=True,
+    )
+
+
 def check_dangerous_command(command: str, env_type: str,
                             approval_callback=None,
                             has_host_access: bool = False) -> dict:
     """Detect a dangerous command and handle approval (pattern layer only). ``has_host_access``:
     a Docker sandbox that bind-mounts host paths must not skip approval.
     Returns ``{"approved": True/False, "message": str or None, ...}``."""
+    required = human_only_match(command, approval_context._get_approval_config())
+    if required is not None:
+        return _required_human_command(command, env_type, has_host_access, required, approval_callback)
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
     blocked = _floor_block(command)
@@ -1405,6 +1433,9 @@ def check_all_command_guards(command: str, env_type: str,
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
     ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
+    required = human_only_match(command, approval_context._get_approval_config())
+    if required is not None:
+        return _required_human_command(command, env_type, has_host_access, required, approval_callback)
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
 

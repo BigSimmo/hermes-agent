@@ -11,6 +11,9 @@ import contextvars
 import copy
 import threading
 import time
+from pathlib import Path
+
+from hermes_constants import hermes_home_key
 from contextlib import contextmanager
 from typing import Any
 
@@ -18,6 +21,17 @@ from tools.thread_context import propagate_context_to_thread
 
 _batch: contextvars.ContextVar[Any] = contextvars.ContextVar("terminal_approval_batch", default=None)
 _slot: contextvars.ContextVar[Any] = contextvars.ContextVar("terminal_approval_slot", default=None)
+
+
+def _approval_context_identity():
+    """Bind prepared consent to profile, process location and terminal configuration.
+
+    This does not acquire a backend or certify its mutable shell cwd.
+    """
+    from tools import terminal_tool
+    from tools.approval_context import get_current_session_key
+    return (hermes_home_key(), get_current_session_key(), str(Path.cwd()),
+            copy.deepcopy(terminal_tool._get_env_config()))
 
 
 class _CancelledPreparation(Exception):
@@ -35,6 +49,7 @@ class _TerminalSlot:
         self.args = None
         self.decision = None
         self.guard_key = None
+        self.approval_context_identity = None
         self.claimed = False
 
     def check_cancelled(self):
@@ -62,6 +77,7 @@ class _TerminalSlot:
                     if not ref.args.get("background"):
                         command = tt.trailing_amp_background_command(command) or command
                     self.guard_key = (command, config["env_type"], tt._docker_has_host_access(config))
+                    self.approval_context_identity = _approval_context_identity()
                     self.decision = tt._check_all_guards(*self.guard_key)
                 finally:
                     reset_current_observability_context(tokens)
@@ -229,6 +245,9 @@ def consume_prepared_guard(command, env_type, has_host_access):
     # human answer still wins; the prepared (often auto/policy) decision is
     # simply not consumed.
     if slot.batch.failure_seen and slot.decision is not None:
+        slot.decision = None
+        return None
+    if slot.approval_context_identity != _approval_context_identity():
         slot.decision = None
         return None
     from tools.approval_context import _approval_tool_call_id

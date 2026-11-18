@@ -3206,6 +3206,71 @@ approvals:
 
 Patterns are case-insensitive fnmatch globs and must be quoted in YAML (a bare leading `*` is a parse error). See [Security — User-Defined Deny Rules](./security.md#user-defined-deny-rules-approvalsdeny) for details.
 
+### Human-only operator actions and structural deny rules
+
+`approvals.human_only` is a list of case-insensitive command globs matched at executable positions.
+Matching operations use the existing native **Approve Once / Deny** transport, never the smart
+reviewer, session/permanent grants, `force`, `mode: off`, yolo or a container shortcut. Unmatched
+ordinary work keeps its existing behavior. An unconditional deny or hardline still wins. With no
+human approval surface, only the matching operation is refused. A user message or model claim of
+approval does not create a native grant.
+
+```yaml
+approvals:
+  human_only:
+    - "gh pr merge"
+    - "gh pr merge [!-]*"
+    - "gh pr merge --[!h]*"
+    - "gh pr merge -[!h-]*"
+    - "gh -* pr merge"
+    - "gh -* pr merge [!-]*"
+    - "gh -* pr merge --[!h]*"
+    - "gh -* pr merge -[!h-]*"
+  deny:
+    - id: protected-work-delete
+      kind: protected_delete
+      names: [ai-rules, Backups]
+    - id: firewall-changes
+      kind: windows_firewall_mutation
+    - id: boot-changes
+      kind: windows_boot_mutation
+```
+
+These examples select bare/current-branch merges, non-option selectors (number, URL or branch),
+and option-leading mutations, including long or short global selectors before `pr merge`. `[!-]` means a
+first character other than `-`; the flag forms exclude the help-leading `h`. Bare `--help` and
+`-h` remain ordinary. Review other executable/wrapper spellings separately; this is not a
+universal merge/API guard. Executable basenames normalize `.exe` and quoted absolute paths;
+recognized shell payloads are scanned, while quoted prose remains data. Read-only PR queries and bare
+`gh pr merge --help` / `gh pr merge -h` do not match these example patterns. Use explicit repository/PR identity and
+an expected-head option in the operation being approved; a grant does not verify remote state.
+
+Adopt source before changing a live policy: older workers do not recognize these typed objects or
+`human_only`. Install the reviewed source, retire/restart affected old source holders through their
+existing owner, verify native loading, then replace legacy deny entries. Keep legacy protections
+until that serial adoption is proved; editing files alone does not update already imported code.
+
+The structural `deny` forms supplement existing string globs without changing their semantics.
+Each object requires a nonempty stable `id` and a supported `kind`; malformed objects refuse
+visibly. `protected_delete` requires nonempty directory-component `names`. It protects **entire
+named trees**, including ordinary-looking child files, for supported deletion commands.
+It does not add a move/rename policy; existing hardlines and legacy rules retain their scope.
+Known non-target option values such as `-ErrorAction Stop` are data, while `-Path` and
+`-LiteralPath` operands remain targets. A filename such as `Backups-notes.txt` is not that directory. Relative deletion targets cannot
+be resolved from Python's process cwd, which may differ from the terminal backend; use an explicit
+verified absolute target instead. This is an agent-side format correction, not another approval.
+
+Firewall and boot policies permit only recognized read/help forms and refuse mutation, abbreviated,
+unknown and chained/wrapped mutation forms. These are bounded shell heuristics, not filesystem or
+OS containment; aliases, dynamic code, reparse points and external APIs need their own controls.
+
+A prepared native human answer is single-use and bound to the exact tool call, command, backend,
+host-access flag, profile, process location and terminal configuration. Changed arguments/context
+or an earlier batch failure invalidate it. Preparation does not acquire the terminal or certify
+its mutable shell cwd. For consequential actions prefer absolute/explicit targets. Existing exact
+native prepared consent is reused without asking twice; arbitrary conversation text is not parsed
+into permission. `hermes approvals test` reports the policy without executing, prompting or saving.
+
 ### Custom smart-approval policy
 
 `approvals.smart_policy` lets you append your own rules to the smart-approval reviewer's instructions. When set, the text is added to the guardian LLM's system prompt (the trusted channel — never alongside the untrusted command text), so you can tighten or relax its judgment for your environment without editing code:

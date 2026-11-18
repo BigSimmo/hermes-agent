@@ -4148,6 +4148,7 @@ export interface Translations extends NoticeTranslations {
       resultInterrupted: string
       memoryWriteNoted: string
       actions: {
+        blocked: string
         read: string
         reading: string
         opened: string

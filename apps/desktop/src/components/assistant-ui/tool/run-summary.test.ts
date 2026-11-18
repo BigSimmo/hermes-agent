@@ -24,6 +24,21 @@ const running = (tools: ToolCallLike[]) => summarizeToolRun(tools, true)
 // edits and other cards are split out before a run is summarized, so there is
 // no "Edited …" clause to test here — that work shows as its own diff card.
 describe('summarizeToolRun', () => {
+  const blocked = () => tool('terminal', { command: 'gh pr merge 0 --repo codex-acceptance-fixture/nonexistent' }, {
+    status: 'blocked', error: 'Command denied by user.', exit_code: -1, output: ''
+  })
+
+  it('counts refused commands separately from commands that ran', () => {
+    expect(settled([blocked()])).toBe('Blocked 1 command')
+    expect(settled([ran('git status'), blocked()])).toBe('Ran 1 command, blocked 1 command')
+  })
+
+  it('still counts an executed failure as ran and failed', () => {
+    expect(settled([tool('terminal', { command: 'missing-command' }, { error: 'Not found', exit_code: 127 })])).toBe(
+      'Ran 1 command, 1 tool call failed'
+    )
+  })
+
   it('names a lone target and counts the rest', () => {
     expect(settled([searched('toolRuns'), read('a.ts'), read('b.ts'), read('c.ts')])).toBe('Explored 4 files')
   })

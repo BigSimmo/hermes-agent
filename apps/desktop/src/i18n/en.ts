@@ -4662,6 +4662,7 @@ export const en: Translations = {
       resultInterrupted: 'Interrupted',
       memoryWriteNoted: 'Memory write noted',
       actions: {
+        blocked: 'Blocked',
         read: 'Read',
         reading: 'Reading',
         opened: 'Opened',

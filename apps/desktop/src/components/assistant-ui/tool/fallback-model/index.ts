@@ -20,6 +20,7 @@ import {
   isRecord,
   numberValue,
   parseMaybeObject,
+  toolCallBlocked,
   unwrapToolPayload
 } from './format'
 import { findFirstUrl, hostnameOf, looksLikePath, looksLikeUrl } from './targets'
@@ -1440,8 +1441,9 @@ function dynamicTitle(
     const command = shellCommand(args)
 
     if (command) {
-      const action =
-        part.toolName === 'execute_code'
+      const action = toolCallBlocked(part)
+        ? translateNow('assistant.tool.actions.blocked')
+        : part.toolName === 'execute_code'
           ? verb(translateNow('assistant.tool.actions.runningCode'), translateNow('assistant.tool.actions.ranCode'))
           : verb(translateNow('assistant.tool.actions.running'), translateNow('assistant.tool.actions.ran'))
 

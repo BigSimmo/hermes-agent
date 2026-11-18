@@ -29,6 +29,36 @@ afterEach(() => {
   setRuntimeI18nLocale('en')
 })
 
+describe('blocked terminal titles', () => {
+  const command = 'gh pr merge 0 --repo codex-acceptance-fixture/nonexistent'
+
+  const blocked = {
+    output: '',
+    exit_code: -1,
+    error: 'BLOCKED: Command denied by user.',
+    status: 'blocked',
+    user_summary: 'You denied this command — it did not run.'
+  }
+
+  it.each([blocked, JSON.stringify(blocked)])('does not describe a refused command as executed', result => {
+    const view = buildToolView(part({ args: { command }, result, toolName: 'terminal' }), '')
+
+    expect(view.title).toBe(`Blocked ${command}`)
+    expect(view.status).toBe('error')
+    expect(view.subtitle).toContain('Command denied by user')
+  })
+
+  it('still describes an executed failure as ran', () => {
+    const view = buildToolView(
+      part({ args: { command: 'missing-command' }, result: { exit_code: 127, output: '' }, toolName: 'terminal' }),
+      ''
+    )
+
+    expect(view.title).toBe('Ran missing-command')
+    expect(view.status).toBe('error')
+  })
+})
+
 describe('buildToolView image handling', () => {
   it('keeps local image paths for the activity renderer to resolve', () => {
     expect(buildToolView(part({ args: { path: '/Users/me/shot.png' } }), '').imageUrl).toBe('/Users/me/shot.png')

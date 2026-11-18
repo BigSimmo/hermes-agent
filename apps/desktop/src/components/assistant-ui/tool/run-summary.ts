@@ -9,6 +9,7 @@ import {
   hostnameOf,
   isFileEditTool,
   parseMaybeObject,
+  toolCallBlocked,
   toolCallFailed
 } from './fallback-model'
 import { skillActivityTitle } from './skill-activity'
@@ -32,7 +33,7 @@ export function isToolCallPart<T extends { type: string }>(part: T): part is Ext
 }
 
 type RunCategory =
-  'analyze' | 'browse' | 'delegate' | 'edit' | 'explore' | 'interact' | 'other' | 'read' | 'run' | 'search'
+  'analyze' | 'blocked' | 'browse' | 'delegate' | 'edit' | 'explore' | 'interact' | 'other' | 'read' | 'run' | 'search'
 
 // Clause order is fixed so the same run always reads the same way, whichever
 // category happens to be live.
@@ -45,12 +46,14 @@ const CATEGORY_ORDER: readonly RunCategory[] = [
   'interact',
   'analyze',
   'run',
+  'blocked',
   'delegate',
   'other'
 ]
 
 const CATEGORY_COPY: Record<RunCategory, { noun: [string, string]; past: string; present: string }> = {
   analyze: { noun: ['image', 'images'], past: 'Analyzed', present: 'Analyzing' },
+  blocked: { noun: ['command', 'commands'], past: 'Blocked', present: 'Blocked' },
   browse: { noun: ['page', 'pages'], past: 'Opened', present: 'Opening' },
   delegate: { noun: ['task', 'tasks'], past: 'Delegated', present: 'Delegating' },
   edit: { noun: ['file', 'files'], past: 'Edited', present: 'Editing' },
@@ -161,7 +164,7 @@ function clause(category: RunCategory, tools: ToolCallLike[], live: boolean): st
   const copy = CATEGORY_COPY[category]
   const verb = live ? copy.present : copy.past
   const count = tools.reduce((sum, tool) => sum + unitCount(tool), 0)
-  const target = count === 1 && category !== 'interact' ? toolTarget(tools[0]) : ''
+  const target = count === 1 && category !== 'interact' && category !== 'blocked' ? toolTarget(tools[0]) : ''
 
   if (target && (live || category !== 'run')) {
     return `${verb} ${target}`
@@ -209,7 +212,7 @@ export function summarizeToolRun(tools: readonly ToolCallLike[], live: boolean):
       continue
     }
 
-    const category = toolCategory(tool.toolName)
+    const category = toolCallBlocked(tool) ? 'blocked' : toolCategory(tool.toolName)
     const group = byCategory.get(category)
 
     if (group) {
@@ -225,7 +228,7 @@ export function summarizeToolRun(tools: readonly ToolCallLike[], live: boolean):
     return group ? [clause(category, group, category === liveCategory)] : []
   })
 
-  const failed = tools.filter(toolCallFailed).length
+  const failed = tools.filter(tool => !toolCallBlocked(tool) && toolCallFailed(tool)).length
 
   if (failed) {
     clauses.push(translateNow('assistant.tool.failedCalls', failed))

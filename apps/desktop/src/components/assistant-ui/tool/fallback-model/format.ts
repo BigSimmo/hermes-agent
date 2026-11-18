@@ -136,6 +136,14 @@ export function toolCallFailed(part: { isError?: boolean; result?: unknown; tool
   )
 }
 
+/** An explicit pre-execution refusal is not a command that ran and failed. */
+export function toolCallBlocked(part: { result?: unknown; toolName?: string }): boolean {
+  return (
+    (part.toolName === 'terminal' || part.toolName === 'execute_code') &&
+    parseMaybeObject(part.result).status === 'blocked'
+  )
+}
+
 export function unwrapToolPayload(value: unknown): unknown {
   const record = parseMaybeObject(value)
 

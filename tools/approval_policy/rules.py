@@ -116,15 +116,40 @@ def _deletion_targets(name: str, args: tuple[str, ...]):
             yield argument
 
 
-def plain_relative_delete(command: str) -> bool:
-    """Only one literal invocation; wrappers and shell state changes stay unresolved."""
+def _plain_relative_delete(command: str) -> bool:
+    """Literal invocations whose commands cannot directly change the shell cwd."""
     calls = list(executable_commands(command))
-    if len(calls) != 1 or any(c in command for c in "$`;&|<>*?[%{}~"):
+    if not calls or any(c in command for c in "$`|<>*?[%{}~()\r\n") or re.search(r"(?<!&)&(?!&)", command):
         return False
-    name, args = calls[0]
-    return name in {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"} and any(
+    state_changes = {
+        "cd", "chdir", "pushd", "popd", "set-location", "sl", "push-location", "pop-location",
+        ".", "source", "eval", "exec", "invoke-expression", "iex", "import-module",
+        "bash", "sh", "zsh", "fish", "cmd", "powershell", "pwsh",
+    }
+    if any(name in state_changes for name, _ in calls):
+        return False
+    return any(name in {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"} and any(
         not ntpath.isabs(p.replace("\\", "/")) for p in _deletion_targets(name, args)
+    ) for name, args in calls
     )
+
+
+def _literal_cd_delete(command: str) -> tuple[str, str] | None:
+    """Recognize one literal cd followed by one deletion, without shell evaluation."""
+    if any(c in command for c in "$`|<>*?[%{}~\r\n#"):
+        return None
+    match = re.fullmatch(r'''\s*cd\s+("[^"]+"|'[^']+'|[^\s;&"'\\]+)\s*(&&|;)\s*(.+?)\s*''', command)
+    if match is None or not _plain_relative_delete(match[3]):
+        return None
+    directory = match[1].strip("\"'")
+    if directory.startswith("-") or (ntpath.splitdrive(directory)[0] and not ntpath.isabs(directory)):
+        return None
+    return directory, ";" if ";" in match[3] else match[2]
+
+
+def plain_relative_delete(command: str) -> bool:
+    """Literal command chains with stable cwd or one preceding literal cd."""
+    return _plain_relative_delete(command) or _literal_cd_delete(command) is not None
 
 
 def _protected_delete(rule: DenyRule, name: str, args: tuple[str, ...]) -> bool:
@@ -188,10 +213,34 @@ _MATCHERS = {
 }
 
 
+def _protected_delete_after_cd(rule: DenyRule, name: str, args: tuple[str, ...], change: tuple[str, str]) -> bool:
+    start = _deletion_cwd.get()
+    directory, separator = change
+    destination = directory if ntpath.isabs(directory) else ntpath.join(start, directory) if start else None
+    # A failed `cd; rm` still deletes in the starting directory; `cd && rm` does not.
+    contexts = (destination, start) if separator == ";" else (destination,)
+    unresolved = None
+    for cwd in contexts:
+        with deletion_cwd_scope(cwd):
+            try:
+                if _protected_delete(rule, name, args):
+                    return True
+            except TargetContextRequired as error:
+                unresolved = error
+    if unresolved is not None:
+        raise unresolved
+    return False
+
+
 def match_structural_rules(command: str, rules: tuple[DenyRule, ...]) -> str | None:
+    change = _literal_cd_delete(command)
     for name, args in executable_commands(command):
         for rule in rules:
-            if _MATCHERS[rule.kind](rule, name, args):
+            if rule.kind == "protected_delete" and change is not None:
+                matched = _protected_delete_after_cd(rule, name, args, change)
+            else:
+                matched = _MATCHERS[rule.kind](rule, name, args)
+            if matched:
                 return rule.id
     return None
 

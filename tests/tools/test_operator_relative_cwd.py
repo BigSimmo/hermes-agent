@@ -145,6 +145,63 @@ def test_explicit_workdir_wins_over_protected_session_record(acquired_terminal):
     assert h.wraps == [(DELETE, str(h.outside.resolve()))]
 
 
+@pytest.mark.parametrize("separator", [";", "&&"])
+@pytest.mark.parametrize("destination", ["protected", "outside"])
+def test_literal_cd_deletion_uses_destination_and_real_start(acquired_terminal, separator, destination):
+    h = acquired_terminal
+    command = f'cd "{getattr(h, destination).as_posix()}" {separator} {DELETE}'
+    result = h.call(command)
+    if destination == "protected":
+        assert result["status"] == "blocked", result
+        assert not result.get("target_context_required"), result
+        assert h.spawned == []
+    else:
+        assert result["exit_code"] == 0, result
+        assert h.wraps == [(command, str(h.outside.resolve()))]
+    assert h.requests == []
+
+
+@pytest.mark.parametrize("separator", [";", "&&"])
+def test_literal_relative_cd_does_not_fall_back_after_failed_cd(acquired_terminal, separator):
+    h = acquired_terminal
+    terminal.record_session_cwd("cwd-contract", str(h.protected))
+    command = f'cd "../workspace" {separator} {DELETE}'
+    result = h.call(command)
+    if separator == ";":
+        assert result["status"] == "blocked", result
+        assert not result.get("target_context_required"), result
+        assert h.spawned == []
+    else:
+        assert result["exit_code"] == 0, result
+        assert h.wraps == [(command, str(h.protected.resolve()))]
+    assert h.requests == []
+
+
+@pytest.mark.parametrize("prefix", ["git status;", "npm test &&", "Write-Output ok;", 'echo "cd ai-rules";'])
+def test_ordinary_literal_compound_cleanup_uses_actual_unchanged_cwd(acquired_terminal, prefix):
+    h = acquired_terminal
+    command = f"{prefix} {DELETE}"
+    result = h.call(command)
+    assert result["exit_code"] == 0, result
+    assert h.wraps == [(command, str(h.outside.resolve()))]
+    assert h.requests == []
+    terminal.record_session_cwd("cwd-contract", str(h.protected))
+    result = h.call(command)
+    assert result["status"] == "blocked", result
+    assert not result.get("target_context_required"), result
+    assert len(h.spawned) == 1
+
+
+def test_cd_conditional_then_semicolon_cleanup_checks_failed_cd_start(acquired_terminal):
+    h = acquired_terminal
+    terminal.record_session_cwd("cwd-contract", str(h.protected))
+    command = f'cd "{h.outside.as_posix()}" && git status; {DELETE}'
+    result = h.call(command)
+    assert result["status"] == "blocked", result
+    assert not result.get("target_context_required"), result
+    assert h.spawned == [] and h.requests == []
+
+
 def test_transient_retry_keeps_pinned_cwd_after_session_record_drift(acquired_terminal, monkeypatch):
     h = acquired_terminal
 
@@ -175,7 +232,7 @@ def test_final_backend_recheck_refuses_lost_cwd_instead_of_fallback(acquired_ter
     (DELETE, {"background": True}),
     (DELETE, {"timeout": 100000}),
     ('pwsh -Command "Remove-Item -LiteralPath generated.txt"', {}),
-    ("cd workspace; Remove-Item -LiteralPath generated.txt", {}),
+    ("cd workspace; cd ../elsewhere; Remove-Item -LiteralPath generated.txt", {}),
     ("Remove-Item -LiteralPath $target", {}),
 ])
 def test_unsupported_relative_forms_are_technical_not_user_denials(acquired_terminal, command, kwargs):
@@ -237,6 +294,27 @@ def test_other_drive_relative_target_requires_real_backend_resolution(acquired_t
     result = h.call(f"Remove-Item -LiteralPath {other_drive}:generated.txt")
     technical_correction(result)
     assert h.spawned == [] and h.requests == []
+
+
+@pytest.mark.platforms("windows")
+def test_native_terminal_literal_cd_removes_only_synthetic_safe_file(acquired_terminal, monkeypatch):
+    h = acquired_terminal
+    safe_file = h.outside / "generated.txt"
+    protected_file = h.protected / "generated.txt"
+    safe_file.write_text("synthetic disposable fixture", encoding="utf-8")
+    protected_file.write_text("synthetic protected sentinel", encoding="utf-8")
+    env = LocalEnvironment(cwd=str(h.outside), persistent=False)
+    monkeypatch.setattr(terminal, "_active_environments", {"cwd-contract": env})
+    try:
+        result = h.call(f'cd "{h.outside.as_posix()}"; rm generated.txt')
+        assert result["exit_code"] == 0, result
+        assert not safe_file.exists()
+        result = h.call(f'cd "{h.protected.as_posix()}"; rm generated.txt')
+        assert result["status"] == "blocked", result
+        assert protected_file.read_text(encoding="utf-8") == "synthetic protected sentinel"
+        assert h.requests == []
+    finally:
+        env.cleanup()
 
 
 @pytest.mark.platforms("windows")

@@ -3259,7 +3259,13 @@ Known non-target option values such as `-ErrorAction Stop` are data, while `-Pat
 `-LiteralPath` operands remain targets. A filename such as `Backups-notes.txt` is not that directory. Relative targets in a simple literal foreground local deletion use the acquired terminal session's
 actual directory, pinned through retries and rechecked before wrapping the command. Python's process
 cwd is never substituted. If that directory disappears, execution stops rather than falling back.
-Background/promoted calls, wrappers, shell-state changes, dynamic targets and nonlocal backends
+Literal command chains without cwd-changing builtins, shell/eval wrappers or dynamic syntax
+also keep that directory, so `git status; rm generated.txt` stays ordinary cleanup.
+One preceding literal `cd <directory>; <deletion>` or `cd <directory> && <deletion>` is supported.
+The semicolon form checks both the starting and destination directories because a failed `cd`
+still runs the deletion; the `&&` form checks the destination. Relative directories use the
+acquired starting directory, and execution keeps that starting directory pinned.
+Background/promoted calls, wrappers, other shell-state changes, dynamic targets and nonlocal backends
 need a verified absolute target; dry-run evaluation likewise has no acquired directory. These return
 `target_context_required` (CLI `context-required`, exit 1), an agent-side correction, not a human
 refusal or another approval. Early batch preparation defers unresolved targets to the acquired caller.

@@ -101,8 +101,8 @@ def test_explicit_protected_shell_cwd_does_not_use_process_cwd(operator_policy, 
     monkeypatch.chdir(tmp_path)
     command = f'cd "{protected.as_posix()}"; Remove-Item -LiteralPath tmp-output.txt'
     result = evaluate_command(command)
-    assert result.get("target_context_required") is True, result
-    assert result["verdict"] != "user-deny", result
+    assert result["verdict"] == "user-deny", result
+    assert result["rule"] == PROTECTED["id"], result
 
 
 @pytest.mark.parametrize("command", [

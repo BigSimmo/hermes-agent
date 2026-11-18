@@ -79,6 +79,8 @@ class _TerminalSlot:
                     self.guard_key = (command, config["env_type"], tt._docker_has_host_access(config))
                     self.approval_context_identity = _approval_context_identity()
                     self.decision = tt._check_all_guards(*self.guard_key)
+                    if self.decision.get("target_context_required"):
+                        self.decision = None  # acquire the backend before resolving this call
                 finally:
                     reset_current_observability_context(tokens)
         finally:

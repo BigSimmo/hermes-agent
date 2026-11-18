@@ -150,6 +150,10 @@ def kill_live_foreground_processes(*, now: bool = False) -> int:
     return len(live)
 
 
+class ExecutionCwdChangedError(ValueError):
+    """A pinned execution location became unusable; never switch its target."""
+
+
 class FileFetchError(RuntimeError):
     """A file could not be extracted from the backend filesystem."""
 
@@ -704,6 +708,12 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         concurrent commands share one environment."""
         return cwd, None
 
+    def _execution_cwd(self, cwd: str, strict: bool):
+        effective, fallback = self._usable_cwd(cwd)
+        if strict and fallback:
+            raise ExecutionCwdChangedError("Execution directory changed; resolve the target again or use a verified absolute path.")
+        return effective, fallback
+
     # --- Unified execute() ---
     def execute(
         self,
@@ -714,6 +724,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         stdin_data: str | None = None,
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
+        strict_cwd: bool = False,
         yield_handler: Callable[[ProcessHandle, str], dict] | None = None) -> dict:
         """Execute a command, return {"output": str, "returncode": int}. ``bounded_capture=True``
         caps retention at ``tool_output.max_bytes`` WHILE draining; only the foreground terminal
@@ -738,7 +749,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         exec_command = fill_timeout_token(exec_command, effective_timeout)
         # An explicit ``cwd`` (the session's recorded cd state) can be just as dead as
         # ``self.cwd``; resolving only the latter left every call exiting 126 at ``cd``.
-        effective_cwd, cwd_fallback = self._usable_cwd(cwd or self.cwd)
+        effective_cwd, cwd_fallback = self._execution_cwd(cwd or self.cwd, strict_cwd)
 
         # Merge sudo stdin with caller stdin.
         effective_stdin = sudo_stdin + (stdin_data or "") if sudo_stdin is not None else stdin_data

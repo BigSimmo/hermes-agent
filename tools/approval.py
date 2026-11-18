@@ -40,7 +40,7 @@ from tools.approval_gateway_wait import _await_gateway_decision
 from tools.approval_provenance import allowlisted_result, preapproved_result
 from tools.approval_prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
 from tools.approval_smart import _smart_verdict
-from tools.approval_policy.rules import human_only_match, requires_manual_answer
+from tools.approval_policy.rules import human_only_match, requires_manual_answer, TargetContextRequired
 
 logger = logging.getLogger(__name__)
 
@@ -1301,7 +1301,10 @@ def _user_deny_block(command: str) -> dict | None:
     """The operator's ``approvals.deny`` rules are documented as never bypassable — not by yolo,
     not by mode=off, and not by an isolated container either: they express intent about what the
     agent may DO, not what it can reach, so they are evaluated before the container fast path."""
-    deny_pattern = _match_user_deny_rule(command)
+    try:
+        deny_pattern = _match_user_deny_rule(command)
+    except TargetContextRequired as error:
+        return error.block()
     if deny_pattern is None:
         return None
     logger.warning("User deny rule %r blocked command: %s", deny_pattern, command[:200])

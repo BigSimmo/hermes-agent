@@ -3256,9 +3256,15 @@ visibly. `protected_delete` requires nonempty directory-component `names`. It pr
 named trees**, including ordinary-looking child files, for supported deletion commands.
 It does not add a move/rename policy; existing hardlines and legacy rules retain their scope.
 Known non-target option values such as `-ErrorAction Stop` are data, while `-Path` and
-`-LiteralPath` operands remain targets. A filename such as `Backups-notes.txt` is not that directory. Relative deletion targets cannot
-be resolved from Python's process cwd, which may differ from the terminal backend; use an explicit
-verified absolute target instead. This is an agent-side format correction, not another approval.
+`-LiteralPath` operands remain targets. A filename such as `Backups-notes.txt` is not that directory. Relative targets in a simple literal foreground local deletion use the acquired terminal session's
+actual directory, pinned through retries and rechecked before wrapping the command. Python's process
+cwd is never substituted. If that directory disappears, execution stops rather than falling back.
+Background/promoted calls, wrappers, shell-state changes, dynamic targets and nonlocal backends
+need a verified absolute target; dry-run evaluation likewise has no acquired directory. These return
+`target_context_required` (CLI `context-required`, exit 1), an agent-side correction, not a human
+refusal or another approval. Early batch preparation defers unresolved targets to the acquired caller.
+Explicit protected directory components remain refused. These heuristics do not establish filesystem
+containment or resolve aliases/reparse points.
 
 Firewall and boot policies permit only recognized read/help forms and refuse mutation, abbreviated,
 unknown and chained/wrapped mutation forms. These are bounded shell heuristics, not filesystem or

@@ -3,6 +3,8 @@
 These are bounded shell heuristics, not an isolation boundary.
 """
 from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
 import fnmatch
 import ntpath
 import re
@@ -12,6 +14,25 @@ from tools.approval_detection import (
     _deobfuscate_shell_word_for_detection, _execution_flag_findings,
     _iter_shell_command_word_spans, _shell_command_segment, SMART_MANUAL_ONLY_DESCRIPTIONS,
 )
+
+
+_deletion_cwd: ContextVar[str | None] = ContextVar("operator_deletion_cwd", default=None)
+
+
+class TargetContextRequired(ValueError):
+    """A format/context correction, never an operator's refusal."""
+
+    def block(self):
+        return {"approved": False, "target_context_required": True, "message": str(self)}
+
+
+@contextmanager
+def deletion_cwd_scope(cwd: str | None):
+    token = _deletion_cwd.set(cwd)
+    try:
+        yield
+    finally:
+        _deletion_cwd.reset(token)
 
 
 @dataclass(frozen=True)
@@ -95,18 +116,40 @@ def _deletion_targets(name: str, args: tuple[str, ...]):
             yield argument
 
 
+def plain_relative_delete(command: str) -> bool:
+    """Only one literal invocation; wrappers and shell state changes stay unresolved."""
+    calls = list(executable_commands(command))
+    if len(calls) != 1 or any(c in command for c in "$`;&|<>*?[%{}~"):
+        return False
+    name, args = calls[0]
+    return name in {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"} and any(
+        not ntpath.isabs(p.replace("\\", "/")) for p in _deletion_targets(name, args)
+    )
+
+
 def _protected_delete(rule: DenyRule, name: str, args: tuple[str, ...]) -> bool:
     if name not in {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri"}:
         return False
+    unresolved = False
     for argument in _deletion_targets(name, args):
         path = argument.replace("\\", "/")
-        if not ntpath.isabs(path) or re.match(r"^[a-zA-Z]:[^/]", path):
-            # The Python process cwd is not necessarily the terminal backend's cwd.
-            # An explicit absolute target lets the agent resolve scope without a new approval.
-            return True
         components = ntpath.normpath(path).replace("\\", "/").lower().split("/")
         if any(n in components for n in rule.names):
             return True
+        if any(c in path for c in "$`*?[%{}~") or re.match(r"^[a-zA-Z]:[^/]", path):
+            unresolved = True
+            continue
+        if not ntpath.isabs(path):
+            cwd = _deletion_cwd.get()
+            if cwd is None:
+                unresolved = True
+                continue
+            path = ntpath.join(cwd, path)
+        components = ntpath.normpath(path).replace("\\", "/").lower().split("/")
+        if any(n in components for n in rule.names):
+            return True
+    if unresolved:
+        raise TargetContextRequired("Deletion needs a literal target and actual local execution context. Use a simple foreground call or a verified absolute literal target.")
     return False
 
 

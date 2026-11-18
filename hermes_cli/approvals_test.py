@@ -24,7 +24,7 @@ EXIT_DENY = 3
 
 _VERDICT_EXIT = {
     "allow": EXIT_ALLOW, "ask-approval": EXIT_ASK, "hardline-deny": EXIT_DENY,
-    "user-deny": EXIT_DENY, "scan-incomplete-deny": EXIT_DENY,
+    "user-deny": EXIT_DENY, "scan-incomplete-deny": EXIT_DENY, "context-required": EXIT_USAGE,
 }
 
 
@@ -53,7 +53,16 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
             "normalized_variants": variants,
         }
 
-    from tools.approval_policy.rules import human_only_match
+    from tools.approval_policy.rules import TargetContextRequired, human_only_match
+
+    def policy_floor():
+        try:
+            return approval_floors._match_user_deny_rule(command), None
+        except TargetContextRequired as error:
+            correction = result("context-required", detail=str(error))
+            correction["target_context_required"] = True
+            return None, correction
+
     required = human_only_match(command, approval_context._get_approval_config())
     if required is not None:
         # Reuse the runtime floor; do not call a prompt, guardian or prepared approval.
@@ -66,7 +75,9 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
         from agent.runtime_self_protection import command_deletes_runtime
         if command_deletes_runtime(command):
             return result("hardline-deny", rule="runtime self-delete", detail="runtime interpreter must remain available")
-        denied = approval_floors._match_user_deny_rule(command)
+        denied, correction = policy_floor()
+        if correction:
+            return correction
         if denied is not None or required == "invalid approvals.human_only policy":
             return result("user-deny", rule=denied or required, detail="operator policy refuses this command")
         return result("ask-approval", rule=required, detail="one native human approval required; bypass and cached grants do not apply")
@@ -74,7 +85,9 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
     # 1. Isolated container backends skip every guard except the operator's approvals.deny
     #    (fires BEFORE the hardline floor at runtime).
     if approval._should_skip_container_guards(env_type):
-        deny_pattern = approval_floors._match_user_deny_rule(command)
+        deny_pattern, correction = policy_floor()
+        if correction:
+            return correction
         if deny_pattern is not None:
             return result(
                 "user-deny", rule=deny_pattern,
@@ -102,7 +115,9 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
         return result("hardline-deny", rule=sudo_desc, detail="sudo stdin guard (unconditional block)")
 
     # 4. User-defined approvals.deny rules — fire before yolo/off.
-    deny_pattern = approval_floors._match_user_deny_rule(command)
+    deny_pattern, correction = policy_floor()
+    if correction:
+        return correction
     if deny_pattern is not None:
         return result(
             "user-deny", rule=deny_pattern,

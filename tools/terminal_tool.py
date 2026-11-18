@@ -1187,6 +1187,24 @@ class _ApprovalVerdict:
     approved_run: bool = False
 
 
+def _target_context_error(message: str) -> str:
+    return _error_json(message, status="target_context_required", target_context_required=True)
+
+
+def _protected_delete_cwd(command, *, env, plan, workdir, session_key, background):
+    from tools.approval_context import _get_approval_config
+    from tools.approval_policy.rules import plain_relative_delete
+    from tools.environments.local import LocalEnvironment
+    rules = _get_approval_config().get("deny") or []
+    active = any(isinstance(r, dict) and r.get("kind") == "protected_delete" for r in rules)
+    if not active or background or plan.promoted_from_foreground_timeout is not None or plan.env_type != "local" or not isinstance(env, LocalEnvironment) or not plain_relative_delete(command):
+        return None
+    requested = _resolve_command_cwd(workdir=workdir, default_cwd=plan.cwd, session_key=session_key,
+                                     env_type=plan.env_type, env=env)
+    usable, fallback = env._usable_cwd(requested)
+    return usable if not fallback and os.path.isabs(usable) else None
+
+
 def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool) -> _ApprovalVerdict:
     """Run command guards; ``force`` skips only generic dangerous-pattern approval.
     Raises :class:`_Rejected` when the command may not run (denied, or pending
@@ -1198,11 +1216,15 @@ def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *,
         floor = _floor_block(command, sudo_guard=True)
         required = human_only_match(command, _get_approval_config())
         if floor is not None:
+            if floor.get("target_context_required"):
+                raise _Rejected(_target_context_error(floor["message"]))
             raise _Rejected(_error_json(floor.get("message", "Command refused by an unconditional floor")))
         if required is None:
             return _ApprovalVerdict(approved_run=True)
     approval = _check_all_guards(command, env_type, has_host_access=_docker_has_host_access(config))
     if not approval["approved"]:
+        if approval.get("target_context_required"):
+            raise _Rejected(_target_context_error(approval["message"]))
         if approval.get("status") == "pending_approval":  # gateway ask mode
             raise _Rejected(_error_json(
                 "", status="pending_approval",
@@ -1427,11 +1449,12 @@ def _run_foreground(
     command: str, env: Any, plan: _ExecPlan, *,
     task_id: Optional[str], session_id: Optional[str], session_key: str, cwd_key: str,
     workdir: Optional[str], approval_note: Optional[str], clear_interrupt: bool,
-    metered: bool = True,
+    metered: bool = True, pinned_cwd: Optional[str] = None,
 ) -> str:
     """Execute in the foreground with retry on transient errors, then finalize. ``metered``
     is False for Hermes' own control-plane commands (``_host_local``)."""
     from hermes_cli.observability.shared_metrics_harness import record_terminal_outcome
+    from tools.environments.base import ExecutionCwdChangedError
     max_retries = 3
     env_type, eff, effective_timeout = plan.env_type, plan.effective_task_id, plan.effective_timeout
 
@@ -1446,7 +1469,7 @@ def _run_foreground(
 
     for retry_count in range(max_retries + 1):
         try:
-            command_cwd = _resolve_command_cwd(
+            command_cwd = pinned_cwd or _resolve_command_cwd(
                 workdir=workdir, default_cwd=plan.cwd, session_key=cwd_key, env_type=env_type,
                 mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                 env=env,
@@ -1456,10 +1479,13 @@ def _run_foreground(
             # internal env.execute() consumers stay unbounded.
             result = env.execute(
                 command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
+                **({"strict_cwd": True} if pinned_cwd else {}),
                 **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
                                 task_id=task_id, session_key=session_key),
             )
             break
+        except ExecutionCwdChangedError as error:
+            return _target_context_error(str(error))
         except Exception as e:
             # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
             # is not a terminal outcome; Hermes' own deadline arrives as ``hermes_timed_out``.
@@ -1672,7 +1698,11 @@ def terminal_tool(
                 ))
             # Pre-exec security checks (floors + dangerous command detection);
             # force=True means the user already confirmed.
-            verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+            from tools.approval_policy.rules import deletion_cwd_scope
+            pinned_cwd = _protected_delete_cwd(command, env=env, plan=plan, workdir=workdir,
+                                              session_key=cwd_key, background=background)
+            with deletion_cwd_scope(pinned_cwd):
+                verdict = _run_approval_guards(command, env_type, plan.config, force=force)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:
@@ -1699,7 +1729,7 @@ def terminal_tool(
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
                 workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
-                metered=not _host_local,
+                metered=not _host_local, pinned_cwd=pinned_cwd,
             ))
     except _Rejected as r:
         return r.result_json

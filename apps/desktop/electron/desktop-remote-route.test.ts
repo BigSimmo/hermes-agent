@@ -5,6 +5,8 @@ import { test } from 'vitest'
 import { normalizeRegistry, REGISTRY_VERSION } from './connection-registry'
 import { backendScopeKey } from './connection-registry'
 import { registryPrimaryBootRoute, resolveDesktopRemoteRoute, v1SshTerminalPoolKey } from './desktop-remote-route'
+import { runPrimaryBackendStartup } from './primary-backend-startup'
+import { RemoteLivenessTracker, revalidateRemoteConnection } from './remote-liveness'
 
 const tokenA = { encoding: 'plain', value: 'token-a' }
 const tokenB = { encoding: 'plain', value: 'token-b' }
@@ -345,6 +347,123 @@ test('local route does not inherit an unrelated registry SSH connection', () => 
 
 test('local config without overrides returns null', () => {
   assert.equal(resolveDesktopRemoteRoute({ config: { mode: 'local' }, registry: registry('local', []) }), null)
+})
+
+test('last-used local wins over a cloud primary when the legacy mode is local', () => {
+  const saved = registry('cloud', [
+    { id: 'cloud', kind: 'cloud', label: 'Cloud', url: 'https://cloud.test', authMode: 'oauth' }
+  ])
+
+  assert.equal(
+    resolveDesktopRemoteRoute({
+      config: { mode: 'local' },
+      registry: { ...saved, launchMode: 'last-used', lastUsed: 'local' }
+    }),
+    null
+  )
+})
+
+const cloudEntry = {
+  id: 'cloud',
+  kind: 'cloud',
+  label: 'Cloud',
+  url: 'https://cloud.test',
+  authMode: 'oauth'
+}
+
+for (const [primary, lastUsed, launchMode, expectedId] of [
+  ['local', 'cloud', 'last-used', 'cloud'],
+  ['cloud', 'local', 'primary', 'cloud'],
+  ['local', 'cloud', 'primary', undefined],
+  ['cloud', 'missing', 'last-used', 'cloud'],
+  ['local', 'missing', 'last-used', undefined]
+] as const) {
+  test(`${launchMode}: primary=${primary}, lastUsed=${lastUsed} selects ${expectedId ?? 'local'}`, () => {
+    const route = resolveDesktopRemoteRoute({
+      config: { mode: 'local' },
+      registry: { ...registry(primary, [cloudEntry]), lastUsed, launchMode }
+    })
+
+    assert.equal(route?.connectionId, expectedId)
+    assert.equal(route?.kind, expectedId ? 'cloud' : undefined)
+  })
+}
+
+for (const source of ['profile', 'env', 'settings'] as const) {
+  test(`explicit ${source} remote outranks a last-used local choice`, () => {
+    const remote = { mode: 'remote', url: 'https://explicit.test', token: tokenA }
+
+    const route = resolveDesktopRemoteRoute({
+      config:
+        source === 'profile'
+          ? { mode: 'local', profiles: { worker: remote } }
+          : source === 'settings'
+            ? { mode: 'remote', remote }
+            : { mode: 'local' },
+      env: source === 'env' ? { url: remote.url, token: 'env-token' } : {},
+      profile: 'worker',
+      registry: { ...registry('cloud', [cloudEntry]), launchMode: 'last-used', lastUsed: 'local' }
+    })
+
+    assert.equal(route?.source, source)
+    assert.equal(route?.kind === 'remote' ? route.url : undefined, 'https://explicit.test')
+  })
+}
+
+test('liveness reset re-resolves the last-used cloud without switching to the local primary', async () => {
+  const saved = { ...registry('local', [cloudEntry]), launchMode: 'last-used' as const, lastUsed: 'cloud' }
+  const resolve = () => resolveDesktopRemoteRoute({ config: { mode: 'local' }, registry: saved })
+  assert.equal(resolve()?.connectionId, 'cloud')
+  const connectionPromise = Promise.resolve({ baseUrl: 'https://cloud.test', mode: 'remote' })
+  let resetCount = 0
+  const tracker = new RemoteLivenessTracker(1)
+
+  const result = await revalidateRemoteConnection({
+    connectionPromise,
+    currentConnectionPromise: () => connectionPromise,
+    probe: async () => {
+      throw new Error('cloud offline')
+    },
+    log: () => undefined,
+    resetConnection: () => {
+      resetCount += 1
+    },
+    tracker
+  })
+
+  assert.equal(result.rebuilt, true)
+  assert.equal(resetCount, 1)
+  assert.equal(resolve()?.connectionId, 'cloud')
+  assert.equal(saved.lastUsed, 'cloud')
+})
+
+test('an unavailable last-used cloud fails startup without a silent local fallback', async () => {
+  const saved = { ...registry('local', [cloudEntry]), launchMode: 'last-used' as const, lastUsed: 'cloud' }
+  let localSteps = 0
+
+  const localStep = async () => {
+    localSteps += 1
+
+    return {}
+  }
+
+  await assert.rejects(
+    runPrimaryBackendStartup({
+      assertCurrentAttempt: () => undefined,
+      resolveRemote: async () => resolveDesktopRemoteRoute({ config: { mode: 'local' }, registry: saved }),
+      connectRemote: async () => {
+        throw new Error('cloud offline')
+      },
+      prepareLocalBackend: localStep,
+      ensureLocalRuntime: localStep,
+      waitForLocalStart: async () => {
+        localSteps += 1
+      },
+      waitForDecision: async () => 'continue-local'
+    }),
+    /cloud offline/
+  )
+  assert.equal(localSteps, 0)
 })
 
 // --- Registry-primary transport gating (#91564 / #90316) ---

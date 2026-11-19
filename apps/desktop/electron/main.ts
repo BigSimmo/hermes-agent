@@ -1,5 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
+import { formatGatewayRestartResult } from './gateway-restart-diagnostics'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import type { GatewayEndpoint } from './local-gateway'
 import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, redialLocalGateway, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
@@ -9861,24 +9862,20 @@ function globalRemoteActive() {
     return true
   }
 
-  // Registry-primary transport (#91564/#90316): a registered remote/cloud/ssh
-  // gateway promoted to primary via connections.json makes the primary
-  // backend remote even while the v1 config.mode still says 'local'. Every
-  // consumer of this flag ("one remote host serves every profile") must see
-  // that, or the local-entry routes delegate into a primary that now dials
-  // remote — respawning the exact loopback children the resolver rung in
-  // desktop-remote-route.ts eliminates.
-  return registryPrimaryIsRemote()
+  // Use the same registry launch choice as resolution, including last-used.
+  // Otherwise local-entry routing and failure classification disagree with
+  // the backend that startup (or a liveness reset) actually opens.
+  return registryLaunchIsRemote()
 }
 
-// True when the v2 registry PRIMARY names a non-local connection. Mirrors the
-// registry fallback rung in resolveDesktopRemoteRoute.
-function registryPrimaryIsRemote() {
+function registryLaunchIsRemote() {
   try {
-    const registry = readDesktopConnectionsRegistry()
-    const entry = registry.connections.find(c => c.id === registry.primary)
-
-    return Boolean(entry && (entry.kind === 'remote' || entry.kind === 'cloud' || entry.kind === 'ssh'))
+    return Boolean(
+      resolveDesktopRemoteRoute({
+        config: { mode: 'local' },
+        registry: readDesktopConnectionsRegistry()
+      })
+    )
   } catch {
     return false
   }
@@ -11231,8 +11228,7 @@ async function restartLocalGatewayOwner(ownerProfile: string): Promise<void> {
     )
   }, ownerProfile)
 
-  const reason = `${result.stdout}\n${result.stderr}`.trim().split(/\r?\n/).filter(Boolean).pop()
-  rememberLog(`[gateway] hermes --profile ${ownerProfile} gateway restart exited ${result.code}${reason ? `: ${reason}` : ''}`)
+  rememberLog(formatGatewayRestartResult(ownerProfile, result))
 }
 
 // A ready gateway whose boot commit differs from this Hermes (it outlived `hermes update`) is

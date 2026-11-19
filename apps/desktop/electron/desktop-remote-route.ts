@@ -149,14 +149,16 @@ export function resolveDesktopRemoteRoute({
   }
 
   if (!modeIsRemoteLike(config.mode)) {
-    // Registry-primary fallback (#91564/#90316): "Make primary" on a
-    // registered remote/cloud/ssh gateway only rewrites connections.json —
-    // the v1 config.mode stays 'local'. Without this rung the primary boot
-    // resolves local and spawns a loopback `hermes serve` the desktop never
-    // uses (it dials the registry primary separately): duplicated MCP sets,
-    // port squat, and a respawn on every poll. A 'local' registry primary
-    // still resolves null, so genuinely-local desktops are untouched.
-    return resolveRegistryPrimaryRoute(registry)
+    // Registry choices do not rewrite the legacy mode (#91564/#90316).
+    // Match the renderer's launch policy so startup and recovery do not dial
+    // the primary when the user asked to return to the last-used gateway.
+    const lastUsed = registry.connections.some(connection => connection.id === registry.lastUsed)
+      ? registry.lastUsed
+      : registry.primary
+
+    const preferredId = registry.launchMode === 'last-used' ? lastUsed : registry.primary
+
+    return resolveRegistryRoute(registry, preferredId)
   }
 
   const kind = config.mode === 'cloud' ? 'cloud' : 'remote'
@@ -177,13 +179,12 @@ export function resolveDesktopRemoteRoute({
   )
 }
 
-/**
- * Lowest-precedence rung: the v2 registry PRIMARY's own transport. Returns
- * null unless the primary names a remote/cloud/ssh entry — i.e. only when the
- * user explicitly made a non-local registered gateway their primary.
- */
-function resolveRegistryPrimaryRoute(registry: ConnectionRegistry): DesktopRemoteRoute | null {
-  const primaryId = String(registry?.primary || '').trim()
+/** Resolve the selected registry entry without substituting another gateway. */
+function resolveRegistryRoute(
+  registry: ConnectionRegistry,
+  connectionId: string = registry.primary
+): DesktopRemoteRoute | null {
+  const primaryId = String(connectionId || '').trim()
 
   if (!primaryId) {
     return null
@@ -237,5 +238,5 @@ export function registryPrimaryBootRoute(registry: ConnectionRegistry): DesktopR
     return null
   }
 
-  return resolveRegistryPrimaryRoute(registry)
+  return resolveRegistryRoute(registry)
 }

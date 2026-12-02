@@ -711,6 +711,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             authority.check_approval_generation(session_id, generation)
         # A native decline must finish before any observer can authorize work.
         self._render_approval_sync(approval_data)
+        # Also tell the user's own Telegram chat (and, for high-risk asks, their SMS number); never delays the prompt.
+        try:
+            from agent.approval_routing import announce_in_background, current_ask_args
+            from gateway.session_context import bound_session_origin
+            _origin = bound_session_origin()
+            announce_in_background(
+                str(approval_data.get("pattern_key") or ""), str(approval_data.get("description") or ""),
+                session_key=self._ctx.session_key or "", request_id=str(approval_data.get("request_id") or ""),
+                answerable=True, origin_platform=_origin["platform"].lower(), origin_chat_id=_origin["chat_id"],
+                tool_args=current_ask_args())
+        except Exception:
+            logger.debug("approval announcement skipped", exc_info=True)
         if self._approval_owner is not None:
             from gateway import local_viewer_events
             authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,

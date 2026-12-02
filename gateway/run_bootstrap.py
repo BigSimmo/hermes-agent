@@ -753,6 +753,9 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     )
     # Set here (not at import) so incidental gateway.run imports from CLI code don't poison it.
     os.environ["HERMES_EXEC_ASK"] = "1"
+    # Remote asks (own Telegram DM / SMS number): bind this gateway process for the shared guard when approvals.remote_ask is set.
+    from agent.guard_attestation import attest_gateway_process
+    attest_gateway_process()
     from hermes_cli.update_proxy_env import restore_user_proxy_env
     restore_user_proxy_env()  # a gateway an update restarted keeps the user's proxy env, not the update's
     _start_gateway_resolve_terminal_cwd()

@@ -1783,6 +1783,9 @@ def main(
     if query or image:
         _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json=output_format == "stream-json")
         return
+    # An interactive terminal a person is sitting at: let the shared guard prove it (nonce + pid attestation).
+    from agent.guard_attestation import attest_interactive_cli
+    attest_interactive_cli()
     cli.run()
 
 

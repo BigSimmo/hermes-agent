@@ -991,6 +991,13 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     hook_kwargs = dict(command=prompt_command, description=prompt_description, pattern_key=pattern_key,
                        pattern_keys=list(pattern_keys), session_key=session_key, surface="cli")
     approval_context._fire_approval_hook("pre_approval_request", **hook_kwargs)
+    if is_cli:
+        # Tell the user's own Telegram chat (and SMS for high-risk asks); the terminal prompt stays the only way to answer.
+        try:
+            from agent.approval_routing import announce_in_background, current_ask_args
+            announce_in_background(pattern_key, prompt_description, answerable=False, tool_args=current_ask_args())
+        except Exception:
+            logger.debug("approval announcement skipped", exc_info=True)
     choice = prompt_dangerous_approval(prompt_command, prompt_description, allow_permanent=allow_permanent,
                                        smart_denied=smart_denied, approval_callback=approval_callback)
     approval_context._fire_approval_hook("post_approval_response", **hook_kwargs, choice=choice)

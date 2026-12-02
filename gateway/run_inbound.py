@@ -1184,6 +1184,13 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         from gateway.session_ingress import executing_admission
         if not event.allow_gateway_control or getattr(event, "_fifo_only", False) or executing_admission.get():
             return None
+        # "approve <id>" / "deny <id>" from the user's own allowlisted Telegram DM or SMS number (agent/approval_routing.py).
+        from agent.approval_routing import handle_remote_reply
+        _platform = getattr(source.platform, "value", source.platform)
+        _reply = handle_remote_reply(event.text or "", platform=str(_platform), chat_id=str(source.chat_id or ""),
+                                     user_id=str(source.user_id or ""), chat_type=str(source.chat_type or ""))
+        if _reply is not None:
+            return _reply
         _reply = self._hm_update_prompt_reply(event, _quick_key)
         if _reply is None:
             _reply = await self._hm_clarify_reply(event, source, _quick_key)

@@ -200,6 +200,9 @@ def _sessions_lock(path: Path) -> Iterator[None]:
     from hermes_cli.auth import _file_lock
 
     lock_path = path.with_name(path.name + ".lock")
+    # The lock helper truncates and stamps the lock file; never let a planted link aim that at another file.
+    if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
+        raise OSError(f"refusing a non-regular attestation lock file ({lock_path})")
     with _file_lock(lock_path, _sessions_lock_holder, 10.0, f"Timed out waiting for attestation lock ({lock_path})"):
         yield
 

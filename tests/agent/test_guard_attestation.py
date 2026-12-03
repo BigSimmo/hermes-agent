@@ -182,3 +182,14 @@ def test_own_emails_never_reach_the_guard_allowlist(tmp_path):
     cfg = ga.RemoteAskConfig((TG,), (SMS,), ("own.address@example.invalid",))
     path = ga.write_ask_allowlist(cfg, tmp_path)
     assert "own" not in path.read_text() and "example" not in path.read_text()
+
+
+def test_a_planted_lock_link_is_refused_and_its_target_is_left_alone(tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    (tmp_path / "interactive-session.json.lock").symlink_to(victim)
+    with pytest.raises(OSError):
+        ga.write_attestation("n" * 20, pid=111, directory=tmp_path, now=1_000.0)
+    ga.remove_attestation(pid=111, directory=tmp_path)
+    assert victim.read_text(encoding="utf-8") == "keep me"
+    assert not (tmp_path / "interactive-session.json").exists()

@@ -203,6 +203,21 @@ NON_MESSAGING_SESSION_SURFACES = frozenset({
 })
 
 
+def bound_session_origin() -> dict[str, str]:
+    """Origin of the inbound message this turn belongs to, read from the gateway-bound ContextVars ONLY.
+
+    Unlike ``get_session_env`` there is no ``os.environ`` fallback, so a value an agent (or anything else) puts in a
+    process environment can never appear here. Empty strings mean "not bound" (CLI, cron, API, kanban). The shared
+    guard reads this from the shell-hook payload to decide whether a Telegram or SMS session may be asked."""
+    def bound(var: ContextVar) -> str:
+        value = var.get()
+        return "" if value is _UNSET else str(value)
+    return {
+        "platform": bound(_SESSION_PLATFORM), "chat_type": bound(_SESSION_CHAT_TYPE),
+        "chat_id": bound(_SESSION_CHAT_ID), "user_id": bound(_SESSION_USER_ID),
+    }
+
+
 def session_is_messaging_surface() -> bool:
     """Whether this turn is delivered over a human messaging channel (checks
     ``HERMES_PLATFORM``, then the session platform, then the session source)."""

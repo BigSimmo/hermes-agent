@@ -625,7 +625,16 @@ def _is_json_object(text: str) -> bool:
 
 def _serialize_payload(event: str, kwargs: dict[str, Any]) -> str:
     """Render the stdin JSON payload; unserialisable values are stringified."""
-    return json.dumps({"hook_event_name": event, **_payload_fields(kwargs)}, ensure_ascii=False, default=str)
+    fields = _payload_fields(kwargs)
+    # Shell-hook stdin only (never outbound webhooks): where the inbound message came from, as the gateway bound it
+    # to this turn. The shared guard uses it, not the environment or tool args, to decide whether a Telegram or SMS
+    # session is Josh's own chat. All-empty for CLI, cron, API and kanban turns.
+    try:
+        from gateway.session_context import bound_session_origin
+        fields["extra"] = {**fields.get("extra", {}), "session_origin": bound_session_origin()}
+    except Exception:
+        logger.debug("session origin unavailable for the hook payload", exc_info=True)
+    return json.dumps({"hook_event_name": event, **fields}, ensure_ascii=False, default=str)
 
 
 def _block_message(primary: Any, secondary: Any) -> str:

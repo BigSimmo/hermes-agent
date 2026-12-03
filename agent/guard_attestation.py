@@ -35,10 +35,12 @@ import os
 import secrets
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +190,20 @@ def _read_sessions(path: Path) -> list[dict]:
     return [r for r in records if isinstance(r, dict)]
 
 
+_sessions_lock_holder = threading.local()
+
+
+@contextmanager
+def _sessions_lock(path: Path) -> Iterator[None]:
+    """Cross-process lock around the attestation file's read-modify-write. Atomic replacement only prevents torn
+    JSON; without this, two launchers starting together (or a start racing an exit) drop each other's record."""
+    from hermes_cli.auth import _file_lock
+
+    lock_path = path.with_name(path.name + ".lock")
+    with _file_lock(lock_path, _sessions_lock_holder, 10.0, f"Timed out waiting for attestation lock ({lock_path})"):
+        yield
+
+
 def _expired(record: dict, now: float) -> bool:
     stamp = record.get("expires_at")
     if not isinstance(stamp, str):
@@ -206,10 +222,11 @@ def write_attestation(nonce: str, *, pid: Optional[int] = None, directory: Optio
     path = (directory or run_dir()) / ATTESTATION_FILE
     stamp = time.time() if now is None else now
     pid = os.getpid() if pid is None else pid
-    kept = [r for r in _read_sessions(path) if r.get("pid") != pid and not _expired(r, stamp)]
-    kept.append({"pid": pid, "nonce": nonce,
-                 "expires_at": datetime.fromtimestamp(stamp + ATTESTATION_TTL_S, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
-    _atomic_write(path, json.dumps({"version": 1, "sessions": kept}, indent=2) + "\n")
+    with _sessions_lock(path):
+        kept = [r for r in _read_sessions(path) if r.get("pid") != pid and not _expired(r, stamp)]
+        kept.append({"pid": pid, "nonce": nonce,
+                     "expires_at": datetime.fromtimestamp(stamp + ATTESTATION_TTL_S, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        _atomic_write(path, json.dumps({"version": 1, "sessions": kept}, indent=2) + "\n")
     return path
 
 
@@ -217,12 +234,13 @@ def remove_attestation(*, pid: Optional[int] = None, directory: Optional[Path] =
     path = (directory or run_dir()) / ATTESTATION_FILE
     pid = os.getpid() if pid is None else pid
     try:
-        kept = [r for r in _read_sessions(path) if r.get("pid") != pid]
-        if kept:
-            _atomic_write(path, json.dumps({"version": 1, "sessions": kept}, indent=2) + "\n")
-        else:
-            path.unlink()
-    except OSError:
+        with _sessions_lock(path):
+            kept = [r for r in _read_sessions(path) if r.get("pid") != pid]
+            if kept:
+                _atomic_write(path, json.dumps({"version": 1, "sessions": kept}, indent=2) + "\n")
+            else:
+                path.unlink()
+    except OSError:  # includes the lock timeout
         pass
 
 

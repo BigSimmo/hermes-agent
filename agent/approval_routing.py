@@ -322,8 +322,10 @@ def announce(rule_key: str, reason: str, *, session_key: str = "", request_id: s
 
 
 def announce_in_background(*args: Any, **kwargs: Any) -> None:
-    """Fire-and-forget :func:`announce` so a slow channel never delays the prompt."""
-    threading.Thread(target=announce, args=args, kwargs=kwargs, daemon=True, name="approval-announce").start()
+    """Fire-and-forget :func:`announce` so a slow channel never delays the prompt. The worker keeps the caller's
+    contextvars, so a secondary profile's ask reads that profile's ``remote_ask`` config and adapters."""
+    from agent.memory_provider import spawn_context_thread
+    spawn_context_thread(announce, name="approval-announce", args=args, kwargs=kwargs).start()
 
 
 def forget(request_id: str) -> None:

@@ -376,3 +376,24 @@ def test_mail_routing_end_to_end_uses_the_bound_call_arguments():
 def test_no_bound_arguments_means_high():
     out = ar.announce(MAIL_KEY, "Send an email", request_id="d5" * 16, cfg=CFG, sender=Recorder(), tool_args=None)
     assert out["tier"] == ar.TIER_HIGH
+
+
+def test_background_announcement_keeps_the_callers_context():
+    """In a multiplex gateway the worker must see the owning profile's contextvars, not the launch profile's."""
+    import contextvars
+    import threading
+    profile = contextvars.ContextVar("test_owning_profile", default="launch")
+    seen, done = [], threading.Event()
+
+    def sender(platform, dest, text):
+        seen.append(profile.get())
+        done.set()
+        return True
+
+    token = profile.set("secondary")
+    try:
+        ar.announce_in_background("shared-guard:gateway-restart:x", "Restart the gateway", request_id="b8" * 16,
+                                  cfg=CFG, sender=sender)
+    finally:
+        profile.reset(token)
+    assert done.wait(5) and seen == ["secondary"]

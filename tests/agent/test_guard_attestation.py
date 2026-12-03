@@ -129,13 +129,39 @@ def test_cli_and_gateway_records_coexist_and_expired_ones_are_dropped(tmp_path):
     assert not (tmp_path / "interactive-session.json").exists()
 
 
-def test_repo_contains_no_real_looking_ids():
-    """The routing and attestation modules must not embed ids or numbers of their own."""
-    import re
-    root = Path(ga.__file__).parent
-    for name in ("guard_attestation.py", "approval_routing.py"):
-        text = (root / name).read_text(encoding="utf-8")
-        assert not re.search(r"\+\d{8,}", text) and not re.search(r"\b\d{9,}\b", text), name
+def test_announcements_and_allowlist_use_only_the_configured_destinations(tmp_path):
+    """Routing has no destinations of its own: every announcement and allowlist entry comes from config."""
+    from agent import approval_routing as ar
+    other_tg, other_sms = "FAKE-TG-CHAT-0002", "+15550100002"
+    cfg = ga.RemoteAskConfig((TG, other_tg), (SMS, other_sms))
+    sent = []
+    ar.announce("shared-guard:protected-delete:x", "Delete a protected path", request_id="f6" * 16, cfg=cfg,
+                sender=lambda platform, dest, text: sent.append((platform, dest)) or True)
+    assert sorted(sent) == sorted([("telegram", TG), ("telegram", other_tg), ("sms", SMS), ("sms", other_sms)])
+    doc = json.loads(ga.write_ask_allowlist(cfg, tmp_path).read_text())
+    assert doc == {"version": 1, "telegram": {"chat_ids": [TG, other_tg]}, "sms": {"numbers": [SMS, other_sms]}}
+    sent.clear()
+    assert ar.announce("shared-guard:protected-delete:x", "Delete", request_id="a7" * 16, cfg=ga.RemoteAskConfig((), ()),
+                       sender=lambda *a: sent.append(a) or True)["sent"] == []
+    assert sent == []
+
+
+def test_concurrent_launchers_keep_each_others_attestation(tmp_path):
+    """The read-modify-write is locked, so launchers starting together never drop one another's record."""
+    import threading
+    barrier = threading.Barrier(8)
+
+    def start(pid):
+        barrier.wait()
+        ga.write_attestation(f"nonce-{pid:02d}" * 3, pid=pid, directory=tmp_path, now=1_000.0)
+
+    workers = [threading.Thread(target=start, args=(pid,)) for pid in range(100, 108)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    pids = sorted(r["pid"] for r in json.loads((tmp_path / "interactive-session.json").read_text())["sessions"])
+    assert pids == list(range(100, 108))
 
 
 def test_own_emails_are_read_lowercased_and_are_optional(tmp_path):

@@ -18,6 +18,7 @@ from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.redact import redact_for_egress
+from agent.memory_patient_filter import mask_patient_details
 
 from agent.memory_caller_scope import bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
 # Moved to agent.memory_context / agent.memory_manager_tools; still importable here because agent.memory_manager is a public
@@ -89,8 +90,9 @@ def _accepts_require_checkpoint(fn: Callable[..., Any]) -> bool:
 def _scrub(text: str) -> str:
     """The shared egress scrub. Like chat-platform and cron delivery it holds even when
     ``security.redact_secrets`` is off (that setting governs local logs, not what leaves the agent)
-    and fails closed."""
-    return redact_for_egress(text)
+    and fails closed. When ``HERMES_PATIENT_FILTER`` is set, patient details are masked too
+    (see ``agent.memory_patient_filter``)."""
+    return mask_patient_details(redact_for_egress(text))
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")

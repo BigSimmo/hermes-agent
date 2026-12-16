@@ -29,6 +29,6 @@ jobs:
 
       - name: Run offline memory tests
         run: >-
-          uv run --no-sync python -m pytest -q
+          HERMES_PYTHON="$PWD/.venv/bin/python" bash scripts/run_tests.sh
           tests/agent/test_memory_patient_filter.py
           tests/agent/test_memory_provider_caller_profile.py

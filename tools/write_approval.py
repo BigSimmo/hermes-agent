@@ -490,6 +490,24 @@ def verify_batch_manifest(payload: dict[str, Any]) -> Optional[str]:
     return None
 
 
+MIN_DIGEST_PREFIX = 12
+
+
+def verify_reviewed_digest(payload: dict[str, Any], reviewed: Optional[str]) -> Optional[str]:
+    """None when ``reviewed`` (a hex prefix of >= 12 chars, as ``/skills diff`` prints it) matches
+    the digest recomputed NOW from the payload and the on-disk bases; else the refusal reason."""
+    prefix = (reviewed or "").strip().lower()
+    if not prefix:
+        return ("batch approval needs the reviewed digest: /skills approve <id> <digest> "
+                "(the 'batch digest' line from /skills diff <id>)")
+    if len(prefix) < MIN_DIGEST_PREFIX or not re.fullmatch(r"[0-9a-f]+", prefix):
+        return f"reviewed digest must be at least {MIN_DIGEST_PREFIX} hex characters"
+    cur = batch_manifest(payload.get("operations") or [], payload.get("name") or None)["digest"]
+    if not cur.startswith(prefix):
+        return "reviewed digest does not match the batch digest recomputed now - re-run /skills diff"
+    return None
+
+
 def _batch_pending_diff(payload: dict[str, Any]) -> str:
     """Per-op diffs for a staged ``batch`` payload (skill_manage operations[]). Ops apply in
     order, so each op reuses the single-op path above with the earlier ops' staged content as

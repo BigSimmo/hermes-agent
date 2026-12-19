@@ -28,7 +28,7 @@ def _fmt_pending_list(subsystem: str) -> str:
     lines.append("")
     lines.append(f"Apply: /{subsystem} approve <id>   Reject: /{subsystem} reject <id>")
     if subsystem == wa.SKILLS:
-        lines.append("Review full diff: /skills diff <id>")
+        lines.append("Review full diff: /skills diff <id>   (a batch: /skills approve <id> <digest from the diff>)")
     return "\n".join(lines)
 
 
@@ -58,13 +58,17 @@ def handle_pending_subcommand(
 
 
 def _usage(subsystem: str) -> str:
-    return f"Usage: /{subsystem} approve|reject <id>  (or 'all')"
+    extra = " [digest]" if subsystem == wa.SKILLS else ""
+    return (f"Usage: /{subsystem} approve <id>{extra} | reject <id>  (or 'all')"
+            + ("\nA skill batch needs the digest from /skills diff <id>: /skills approve <id> <digest>"
+               if subsystem == wa.SKILLS else ""))
 
 
 def _approve(subsystem: str, rest: list[str], memory_store) -> str:
     if not rest:
         return _usage(subsystem)
     target = rest[0]
+    reviewed_digest = rest[1] if len(rest) > 1 else None
     records = wa.list_pending(subsystem)
     if not records:
         return f"No pending {subsystem} writes."
@@ -78,7 +82,7 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
 
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
     for rec in targets:
-        ok, msg, result = _apply_one(subsystem, rec, memory_store)
+        ok, msg, result = _apply_one(subsystem, rec, memory_store, reviewed_digest)
         if ok:
             wa.discard_pending(subsystem, rec["id"])
             applied += 1
@@ -125,7 +129,7 @@ def _matched_entries(payload) -> list[str]:
             for op in destructive_ops(payload)]
 
 
-def _apply_one(subsystem: str, rec, memory_store):
+def _apply_one(subsystem: str, rec, memory_store, reviewed_digest=None):
     """``(ok, error, result)`` — *result* is the applier's full payload (empty on exceptions)."""
     payload = rec.get("payload", {})
     try:
@@ -136,7 +140,14 @@ def _apply_one(subsystem: str, rec, memory_store):
             result = apply_memory_pending(payload, memory_store)
         else:
             from tools.skill_manager_tool import apply_skill_pending
-            result = json.loads(apply_skill_pending(payload))
+            if payload.get("action") == "batch":
+                # A batch applies only against the digest the approver reviewed (never 'all').
+                reason = wa.verify_reviewed_digest(payload, reviewed_digest)
+                if reason:
+                    return False, f"batch refused, nothing written: {reason}", {}
+                result = json.loads(apply_skill_pending(payload, reviewed_digest=reviewed_digest))
+            else:
+                result = json.loads(apply_skill_pending(payload))
         return bool(result.get("success")), result.get("error", ""), result
     except Exception as e:
         return False, str(e), {}

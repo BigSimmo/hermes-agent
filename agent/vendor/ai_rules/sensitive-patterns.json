@@ -1,0 +1,256 @@
+{
+  "version": "2.1.0",
+  "updated": "2026-12-12",
+  "description": "Canonical shared sensitive-pattern specification for WA Health routing/send guards, two-tier S1a-calibrated patient filter, secret tokens, opt-out handling, sensitive browser/mail origins, and agent shell browser/1Password guards.",
+  "wa_health_routing_and_send": {
+    "wa_health_email_regex": "@(?:[\\w-]+\\.)*health\\.wa\\.gov\\.au\\b",
+    "wa_health_domain_regex": "(?:^|[^\\w.-])(?:[\\w-]+\\.)*health\\.wa\\.gov\\.au\\b",
+    "wa_health_exchange_dn_regex": "/o=(?:HealthWA|[A-Za-z0-9_-]+)\\b",
+    "blocked_send_domains": [
+      "agentmail.to"
+    ],
+    "wa_health_prohibited_recipients_regex": "(?:^|[\\s<,;\"'])([a-z0-9._%+-]*(?:servicedesk|helpdesk|it\\.support|ict|hss|privacy|foi|infogov|governance|postmaster|mailadmin|exchange|cybersecurity|security|records\\.management)[a-z0-9._%+-]*@(?:[\\w-]+\\.)*(?:health\\.wa|wa)\\.gov\\.au)\\b"
+  },
+  "patient_filter": {
+    "synthetic_fixture_path_regex": "(?:\\.test\\.[^/.\\s]+$|(?:^|/)(?:tests|fixtures)/[^/].*)",
+    "schema_version": "2.0.0",
+    "s1a_umrn_slot": {
+      "s1a_calibrated": true,
+      "notes": "S1a-calibrated WA Health WebPAS UMRN format (1 letter + 7 digits, case-insensitive on prefix/letter, plus labelled UMRN/MRN/URN 6-8 digits) paired with patient-name rule within 240 chars. Zero blanket WA Health / health.wa.gov.au / MHA blocks.",
+      "umrn_regex": "\\b(?:UMRN\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?)?(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b))",
+      "umrn_flags": "i",
+      "labelled_umrn_regex": "\\b(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?[A-Z]?\\d{6,8}\\b",
+      "labelled_umrn_flags": "i",
+      "patient_name_regex": "(?:\\b(?:[Pp]atient|PATIENT|[Pp]t|PT)\\s+[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){1,2}\\b|\\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME|[Rr]e|RE)\\s*[:#-]\\s*[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){1,2}\\b|\\b(?!(?:CRP|ECG|EEG|EMG|FBC|CBC|LFT|TSH|ANC|WBC|WCC|RBC|ESR|CK|BNP|INR|BMI|GFR|AST|ALT|GGT|LDH|PSA|CT|MRI|PET|MHA|ECT|TMS|NMS|DVT|PE|MI|AF|OSA|COPD|CKD|AKI|UTI|ICU|ED|GP|IV|IM|PO|SC|PRN|BD|TDS|QID|OD|BP|HR|RR|ULN|GCS|UEC|WA|AU|UK|US|USA|NSW|VIC|QLD|SA|NT|ACT|TAS|SOP|PBS|TGA|RANZCP|NMHS|EMHS|SMHS|WACHS|CAHS|RPH|FSH|SCGH|KEMH|PCH|AKG)\\s*,\\s*(?:Echo|Echocardiogram|Troponin|Baseline|Weekly|Monthly|Daily|Repeat|Monitor|Monitoring|Check|Review|Start|Stop|Table|Figure|Appendix|Section|Form|Clozapine|Lithium|Olanzapine|Risperidone|Quetiapine|Haloperidol|Sodium|Potassium|Glucose|Creatinine|Magnesium|Prolactin|Neutrophils|Platelets|Lipids|Thyroid|Renal|Liver|Blood|Pulse|Temp|Temperature|Weight|Height|Oral|Chest|Urine|Serum|Fasting|Metabolic|Physical|Vital)\\b)[A-Z]{2,20},\\s*[A-Z][a-z'’-]{1,20}\\b)",
+      "patient_name_flags": "",
+      "proximity_chars": 240,
+      "require_both_in_read_tier": true
+    },
+    "read_tier": {
+      "mode": "umrn_and_name_only",
+      "blanket_wa_health_block": false,
+      "uses_s1a_slot": true
+    },
+    "store_send_tier": {
+      "inherits_read_tier": true,
+      "blanket_wa_health_block": false,
+      "patterns": [
+        {
+          "id": "labelled_umrn_mrn",
+          "regex": "\\b(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?(?:[A-Z][\\s-]?)?(?:\\d[\\s-]?){4,9}\\d\\b",
+          "flags": "i"
+        },
+        {
+          "id": "medicare_number",
+          "regex": "\\b(?:medicare(?:\\s*(?:no\\.?|num|number|#|id|card))?\\s*(?:[:#-]\\s*)?)?[2-6]\\d{3}[\\s-]?\\d{5}[\\s-]?\\d(?:[\\s/-]?\\d)?\\b",
+          "flags": "i",
+          "require_keyword_context": "\\bmedicare\\b"
+        },
+        {
+          "id": "ihi_number",
+          "regex": "\\b(?:IHI\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?)?800360(?:[\\s-]?\\d{4}){2}[\\s-]?\\d{2}\\b",
+          "flags": "i"
+        },
+        {
+          "id": "ndis_id",
+          "regex": "\\bNDIS\\s*(?:participant\\s*)?(?:(?:no\\.?|number|id|#)\\s*)?(?:[:#-]\\s*)?\\d{9}\\b",
+          "flags": "i"
+        },
+        {
+          "id": "dva_id",
+          "regex": "\\bDVA\\s*(?:(?:file|card)\\s*)?(?:(?:no\\.?|number|id|#)\\s*)?(?:[:#-]\\s*)?[A-Z]{1,2}\\d{5,8}[A-Z]?\\b",
+          "flags": "i"
+        },
+        {
+          "id": "mha_patient_id",
+          "regex": "\\b(?:MHA\\s*(?:order\\s+ref|order\\s+no\\.?|order\\s+number|id|no\\.?|number|order|ref)\\s*(?:[:#-]\\s*)?[A-Z0-9-]{4,14}|Form\\s+(?:1[A-D]|2|3[A-D]|4[A-B]|5[A-B]|6[A-D]|7[A-D]|8[A-B]|9|10[A-B]|11[A-B])\\b[^\\n]{0,80}\\b(?:UMRN|DOB|patient\\s*name|surname)\\b)",
+          "flags": "i"
+        }
+      ],
+      "cooccurrence_rules": [
+        {
+          "id": "name_plus_dob",
+          "a_regex": "(?:\\b(?:[Pp]atient\\s+[Nn]ame|PATIENT\\s+NAME|[Pp]t\\s+[Nn]ame|PT\\s+NAME|[Cc]lient\\s+[Nn]ame|CLIENT\\s+NAME|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME)\\s*[:#-]\\s*[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){0,2}\\b|\\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Rr]e|RE)\\s*[:#-]\\s*[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){1,2}\\b|\\b(?!(?:CRP|ECG|EEG|EMG|FBC|CBC|LFT|TSH|ANC|WBC|WCC|RBC|ESR|CK|BNP|INR|BMI|GFR|AST|ALT|GGT|LDH|PSA|CT|MRI|PET|MHA|ECT|TMS|NMS|DVT|PE|MI|AF|OSA|COPD|CKD|AKI|UTI|ICU|ED|GP|IV|IM|PO|SC|PRN|BD|TDS|QID|OD|BP|HR|RR|ULN|GCS|UEC|WA|AU|UK|US|USA|NSW|VIC|QLD|SA|NT|ACT|TAS|SOP|PBS|TGA|RANZCP|NMHS|EMHS|SMHS|WACHS|CAHS|RPH|FSH|SCGH|KEMH|PCH|AKG)\\s*,\\s*(?:Echo|Echocardiogram|Troponin|Baseline|Weekly|Monthly|Daily|Repeat|Monitor|Monitoring|Check|Review|Start|Stop|Table|Figure|Appendix|Section|Form|Clozapine|Lithium|Olanzapine|Risperidone|Quetiapine|Haloperidol|Sodium|Potassium|Glucose|Creatinine|Magnesium|Prolactin|Neutrophils|Platelets|Lipids|Thyroid|Renal|Liver|Blood|Pulse|Temp|Temperature|Weight|Height|Oral|Chest|Urine|Serum|Fasting|Metabolic|Physical|Vital)\\b)[A-Z]{2,20},\\s*[A-Z][a-z'’-]{1,20}\\b)",
+          "a_flags": "",
+          "b_regex": "\\b(?:DOB|D\\.O\\.B\\.?|date\\s+of\\s+birth)\\s*(?:[:#-]\\s*)?(?:\\d{1,2}[/.-]\\d{1,2}[/.-]\\d{2,4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{2,4})\\b",
+          "b_flags": "i",
+          "proximity_chars": 240
+        },
+        {
+          "id": "name_plus_clinical_detail",
+          "a_regex": "(?:\\b(?:[Pp]atient\\s+[Nn]ame|PATIENT\\s+NAME|[Pp]t\\s+[Nn]ame|PT\\s+NAME|[Cc]lient\\s+[Nn]ame|CLIENT\\s+NAME|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME)\\s*[:#-]\\s*[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){0,2}\\b|\\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Rr]e|RE)\\s*[:#-]\\s*[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){1,2}\\b|\\b(?!(?:CRP|ECG|EEG|EMG|FBC|CBC|LFT|TSH|ANC|WBC|WCC|RBC|ESR|CK|BNP|INR|BMI|GFR|AST|ALT|GGT|LDH|PSA|CT|MRI|PET|MHA|ECT|TMS|NMS|DVT|PE|MI|AF|OSA|COPD|CKD|AKI|UTI|ICU|ED|GP|IV|IM|PO|SC|PRN|BD|TDS|QID|OD|BP|HR|RR|ULN|GCS|UEC|WA|AU|UK|US|USA|NSW|VIC|QLD|SA|NT|ACT|TAS|SOP|PBS|TGA|RANZCP|NMHS|EMHS|SMHS|WACHS|CAHS|RPH|FSH|SCGH|KEMH|PCH|AKG)\\s*,\\s*(?:Echo|Echocardiogram|Troponin|Baseline|Weekly|Monthly|Daily|Repeat|Monitor|Monitoring|Check|Review|Start|Stop|Table|Figure|Appendix|Section|Form|Clozapine|Lithium|Olanzapine|Risperidone|Quetiapine|Haloperidol|Sodium|Potassium|Glucose|Creatinine|Magnesium|Prolactin|Neutrophils|Platelets|Lipids|Thyroid|Renal|Liver|Blood|Pulse|Temp|Temperature|Weight|Height|Oral|Chest|Urine|Serum|Fasting|Metabolic|Physical|Vital)\\b)[A-Z]{2,20},\\s*[A-Z][a-z'’-]{1,20}\\b)",
+          "a_flags": "",
+          "b_regex": "\\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\\s+state\\s+exam|risk\\s+assessment|triage\\s+note|discharge\\s+summary|referral\\s+letter|ward\\b|chart\\b)\\b",
+          "b_flags": "i",
+          "proximity_chars": 240
+        },
+        {
+          "id": "dob_plus_clinical_detail",
+          "a_regex": "\\b(?:DOB|D\\.O\\.B\\.?|date\\s+of\\s+birth)\\s*(?:[:#-]\\s*)?(?:\\d{1,2}[/.-]\\d{1,2}[/.-]\\d{2,4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{2,4})\\b",
+          "a_flags": "i",
+          "b_regex": "\\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\\s+state\\s+exam|risk\\s+assessment|triage\\s+note|discharge\\s+summary|referral\\s+letter|ward\\b|chart\\b)\\b",
+          "b_flags": "i",
+          "proximity_chars": 240
+        },
+        {
+          "id": "lowercase_name_plus_umrn",
+          "a_regex": "\\b(?:[Pp]atient(?:\\s*[Nn]ame)?|PATIENT(?:\\s*NAME)?|[Pp]t|PT|name|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME)\\s*[:#]+\\s*[a-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}\\s+[A-Za-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}(?:\\s+[A-Za-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24})?\\b",
+          "a_flags": "",
+          "b_regex": "\\b(?:UMRN|MRN|URN)?\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b))|\\b(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?[A-Z]?\\d{6,8}\\b",
+          "b_flags": "i",
+          "proximity_chars": 240
+        }
+      ]
+    }
+  },
+  "secret_tokens": {
+    "provider_tokens": [
+      {
+        "name": "openai_or_anthropic_key",
+        "regex": "sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}"
+      },
+      {
+        "name": "supermemory_key",
+        "regex": "sm_[A-Za-z0-9_-]{20,}"
+      },
+      {
+        "name": "github_token",
+        "regex": "gh[pousr]_[A-Za-z0-9_]{20,}"
+      },
+      {
+        "name": "github_fine_grained_pat",
+        "regex": "github_pat_[A-Za-z0-9_]{20,}"
+      },
+      {
+        "name": "slack_token",
+        "regex": "xox[baprs]-[A-Za-z0-9-]{10,}"
+      },
+      {
+        "name": "slack_app_token",
+        "regex": "xapp-[A-Za-z0-9-]{10,}"
+      },
+      {
+        "name": "aws_access_key",
+        "regex": "(?:AKIA|ASIA)[A-Z0-9]{16}"
+      },
+      {
+        "name": "google_api_key",
+        "regex": "AIza[0-9A-Za-z_-]{35}"
+      },
+      {
+        "name": "onepassword_service_account",
+        "regex": "ops_[A-Za-z0-9_+/=-]{40,}"
+      },
+      {
+        "name": "supabase_secret_key",
+        "regex": "sb_secret_[A-Za-z0-9_-]{16,}"
+      },
+      {
+        "name": "stripe_key",
+        "regex": "(?:pk|sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"
+      },
+      {
+        "name": "gitlab_pat",
+        "regex": "glpat-[A-Za-z0-9_-]{20,}"
+      },
+      {
+        "name": "huggingface_token",
+        "regex": "hf_[A-Za-z0-9]{20,}"
+      },
+      {
+        "name": "npm_token",
+        "regex": "npm_[A-Za-z0-9]{30,}"
+      },
+      {
+        "name": "pypi_token",
+        "regex": "pypi-[A-Za-z0-9_-]{30,}"
+      }
+    ],
+    "cli_secret_flag_regex": "(--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key))(\\s*=\\s*|\\s+)(\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;\"'`<>]+)"
+  },
+  "sensitive_origins": {
+    "exact_or_subdomain": [
+      "health.wa.gov.au",
+      "outlook.office.com",
+      "outlook.office365.com",
+      "outlook.live.com",
+      "mail.google.com",
+      "login.microsoftonline.com",
+      "1password.com",
+      "1password.ca",
+      "1password.eu",
+      "nab.com.au",
+      "commbank.com.au",
+      "anz.com",
+      "anz.com.au",
+      "westpac.com.au",
+      "macquarie.com",
+      "macquarie.com.au",
+      "ing.com.au",
+      "bendigobank.com.au",
+      "suncorp.com.au",
+      "bankwest.com.au",
+      "stgeorge.com.au",
+      "hsbc.com.au",
+      "boq.com.au",
+      "ubank.com.au",
+      "bankofmelbourne.com.au",
+      "banksa.com.au",
+      "bankofamerica.com",
+      "netbank.com.au"
+    ],
+    "sensitive_host_labels": [
+      "1password",
+      "commbank",
+      "westpac",
+      "bankwest",
+      "bendigobank",
+      "ubank"
+    ],
+    "sensitive_host_label_prefixes": []
+  },
+  "browser_and_secret_shell_guards": {
+    "cdp_port_9222_regex": "(?:--remote-debugging-port(?:=|\\s+|:)[\"']?9222\\b|(?:https?|wss?)://(?:localhost|127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|0\\.0\\.0\\.0|\\[::1?\\]):9222(?:[/?#\\s\"']|$)|(?:localhost|127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|0\\.0\\.0\\.0|\\[::1?\\]):9222\\b)",
+    "personal_browser_profiles_regex": "(?:Google[\\\\/]+Chrome(?:\\s+(?:Beta|Dev|Canary|SxS))?[\\\\/]+(?:User(?:\\\\?\\s*|_)Data|USERDA~\\d)|Microsoft[\\\\/]+Edge(?:\\s+(?:Beta|Dev|Canary|SxS))?[\\\\/]+(?:User(?:\\\\?\\s*|_)Data|USERDA~\\d)|Mozilla[\\\\/]+Firefox[\\\\/]+Profiles)",
+    "onepassword_cli_secret_regex": "(?:^|[\\s;&|(`\"'={])(?:\"(?:[^\"\\r\\n]*[\\\\/])?op(?:\\.exe)?\"|'(?:[^'\\r\\n]*[\\\\/])?op(?:\\.exe)?'|(?:[A-Za-z]:[\\\\/][^\\s\"'`]*[\\\\/])?op(?:\\.exe)?[\"']?)\\s+(?:(?:--?[A-Za-z0-9_-]+(?:=[^\\s]+|\\s+[^\\s-]+)?\\s+)*)(?:read|inject|run|item\\s+get|document\\s+get)\\b"
+  },
+  "memory_policy": {
+    "excluded_default_coding_namespaces": [
+      "healthwa_documents"
+    ],
+    "always_ask_mcp_servers": [
+      "1password",
+      "onepassword"
+    ]
+  },
+  "onepassword_mcp_scope": {
+    "personal_vault_name_markers": [
+      "personal",
+      "private",
+      "employee",
+      "primary"
+    ],
+    "allowed_vault_ids": [
+      "7tagrg6hpcwf2ul6laiuv74egi",
+      "fgp4sytzn7gzj7ssc5q66wna4e"
+    ]
+  },
+  "cloud_dispatch_labels": {
+    "description": "Cloud dispatch label tripwire (patient_umrn; wa_health_label and patient_medicare were dropped on 13 Dec 2026 because WA Health content may go to cloud agents and only patient identifiers are vital) blocks any plain mention of this word in text sent to cloud agents. A mention is let through only when it is a rule keeping that material out: an exclusion word (no, never, not, without, exclude, except, avoid, do not) comes at most cue_window_words words before it in the same clause, and the clause carries no data (no run of 4+ digits, email address, link, quote, sender or subject words, title plus name, or two capitalised words in a row). Everything else still blocks, and the domain, secret, IHI and patient-filter checks are unchanged. Used by cloud_dispatch_labels.py and cloud-dispatch-labels.mjs.",
+    "patterns": {
+      "patient_umrn": "\\bumrns?\\b"
+    },
+    "pattern_flags": "i",
+    "clause_boundary_regex": "[.;:!?\\n]",
+    "max_clause_chars": 240,
+    "cue_window_words": 8,
+    "exclusion_cue_regex": "\\b(?:no|never|not|nor|without|exclud(?:e|es|ed|ing)|except|avoid(?:s|ing)?|don['’]t|do\\s+not|must\\s+not)\\b",
+    "exclusion_cue_flags": "i",
+    "enforcement_predicate_regex": "\\b(?:is|are|be|gets?)\\s+(?:masked|redacted|refused|blocked|filtered|scrubbed|stripped)\\b",
+    "enforcement_predicate_flags": "i",
+    "data_veto_regex": "\\d{4,}|@|https?://|[\"“”]|\\b(?:from|says|said|wrote|writes|subject|re|regarding|attached|dear)\\b",
+    "data_veto_flags": "i",
+    "name_veto_regex": "\\b(?:Dr|Mr|Mrs|Ms|Miss|Prof)\\.?\\s+[A-Z]|\\b[A-Z][A-Za-z'’-]*\\s+[A-Z][A-Za-z'’-]*\\b",
+    "name_veto_flags": ""
+  }
+}

@@ -333,6 +333,8 @@ class WebhookAdapter(BasePlatformAdapter):
         return await self._deliver_to(delivery, chat_id, content)
 
     async def _deliver_to(self, delivery: dict[str, Any], chat_id: str, content: str) -> SendResult:
+        from agent.outbound_guard import guard_text
+        content = guard_text(content, path="webhook")  # before any lane (log, GitHub comment, cross-platform)
         deliver_type = delivery["deliver"]
         if deliver_type == "log":
             logger.info("[webhook] Response for %s: %s", chat_id, content[:200])
@@ -944,6 +946,8 @@ class WebhookAdapter(BasePlatformAdapter):
 
     async def _direct_deliver(self, content: str, delivery: dict) -> SendResult:
         """deliver_only: dispatch *content* to the same delivery helpers agent-mode ``send()`` uses."""
+        from agent.outbound_guard import guard_text
+        content = guard_text(content, path="webhook.direct")
         deliver_type = delivery.get("deliver", "log")
         if deliver_type == "log":  # startup validation rejects deliver_only + log; guard defensively
             logger.info("[webhook] direct-deliver log-only: %s", content[:200])
@@ -954,6 +958,8 @@ class WebhookAdapter(BasePlatformAdapter):
 
     async def _deliver_github_comment(self, content: str, delivery: dict) -> SendResult:
         """Post agent response as a GitHub PR/issue comment via ``gh`` CLI."""
+        from agent.outbound_guard import guard_text
+        content = guard_text(content, path="webhook.github")  # lowest layer: covers retries and direct callers
         extra = delivery.get("deliver_extra", {})
         repo, pr_number = extra.get("repo", ""), extra.get("pr_number", "")
         if not repo or not pr_number:
@@ -1013,6 +1019,8 @@ class WebhookAdapter(BasePlatformAdapter):
         return self.gateway_runner._authorization_adapter(target_platform, profile)
 
     async def _deliver_cross_platform(self, platform_name: str, content: str, delivery: dict) -> SendResult:
+        from agent.outbound_guard import guard_text
+        content = guard_text(content, path="webhook.cross_platform")
         """Route response to another platform (telegram, discord, etc.)."""
         if not self.gateway_runner:
             return SendResult(success=False, error="No gateway runner for cross-platform delivery")

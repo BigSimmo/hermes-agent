@@ -84,7 +84,12 @@ def _telegram_retry_delay(exc: Exception, attempt: int) -> float | None:
 
 async def _send_telegram_message_with_retry(bot, *, attempts: int = 3, **kwargs):
     """``bot.send_message`` with bounded retries on transient failures."""
+    from agent.outbound_guard import guard_text
+
     for attempt in range(attempts):
+        for _key in ("text", "caption"):  # re-checked on every attempt, retries included
+            if isinstance(kwargs.get(_key), str):
+                kwargs[_key] = guard_text(kwargs[_key], path="telegram.standalone")
         try:
             return await bot.send_message(**kwargs)
         except Exception as exc:
@@ -258,6 +263,9 @@ def _telegram_format(message):
 
 async def _send_telegram(token, chat_id, message, media_files=None, thread_id=None, disable_link_previews=False, force_document=False):
     """One-shot Telegram Bot API send; parse failures fall back to plain text."""
+    from agent.outbound_guard import guard_text
+
+    message = guard_text(message, path="telegram.standalone")
     try:
         formatted, send_parse_mode, _has_html = _telegram_format(message)
         bot = _telegram_bot(token)

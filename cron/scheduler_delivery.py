@@ -174,7 +174,9 @@ def _redact_cron_payload(text: str, what: str) -> str:
         return text
     try:
         from agent.redact import redact_sensitive_text
-        return redact_sensitive_text(text, force=True)
+        from agent.outbound_guard import guard_text
+        # Secret redaction first, then the shared patient/secret filter (fails closed to a notice).
+        return guard_text(redact_sensitive_text(text, force=True), path=f"cron.{what}")
     except Exception as e:
         logger.warning("Failed to redact secrets from cron %s: %s", what, e)
         return "[REDACTED - redaction failed]"

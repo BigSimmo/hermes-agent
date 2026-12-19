@@ -1694,6 +1694,7 @@ DEFAULT_CONFIG = {
             "paperclip_token_env": "",
             "hub_endpoint": "",
             "hub_token_env": "",
+            "default_issue_id": "",
         },
     },
     # Permanently allowed dangerous command patterns (added via "always" approval).

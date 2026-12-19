@@ -17,11 +17,13 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -42,6 +44,16 @@ _SILENT_DECLINE_CODES = frozenset({
     "unknown-channel",
     "unknown-agent",
 })
+
+# A pending request that is not answered within this window is dropped, never honoured.
+PENDING_TTL = dt.timedelta(hours=24)
+_MAX_QUESTION_CHARS = 500
+
+# Only messages that look like a yes/no answer are taken over when they do not reply to the request.
+_ANSWER_RE = re.compile(
+    r"^(yes|yep|yeah|y|ok|okay|approve[ds]?|go ahead|go|do it|proceed|confirmed?|sure|please do"
+    r"|no|nope|nah|dont|do not|stop|cancel|decline[ds]?|reject(ed)?|deny|denied|never|wait|hold)\b"
+)
 
 HttpPostFn = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
 SinkFn = Callable[[dict[str, Any]], None]
@@ -76,6 +88,7 @@ class OwnerIntakeConfig:
     hub_token_env: str = ""
     bot_ids: tuple[str, ...] = ()
     http_timeout_s: float = 10.0
+    default_issue_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -106,8 +119,31 @@ class IntakeOutcome:
     failed_sinks: dict[str, str] = field(default_factory=dict)
 
 
+def _parse_time(value: str) -> Optional[dt.datetime]:
+    try:
+        parsed = dt.datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _is_expired(req: "PendingOwnerRequest", now: dt.datetime) -> bool:
+    """Fail closed: an unparseable or timezone-less ``asked_at`` counts as expired."""
+    asked = _parse_time(req.asked_at)
+    return asked is None or now - asked > PENDING_TTL
+
+
+@dataclass(frozen=True)
+class PendingResolution:
+    """Which pending request (if any) a chat message addresses."""
+
+    request: Optional["PendingOwnerRequest"] = None
+    ambiguous: bool = False  # several pending and the message does not name exactly one
+    replied_to_request: bool = False  # the message replies to the resolved request's ask
+
+
 class PendingRequestStore:
-    """In-memory registry of pending owner requests keyed by request_id."""
+    """In-memory registry of pending owner requests keyed by request_id (24 h expiry)."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -121,28 +157,50 @@ class PendingRequestStore:
         with self._lock:
             return self._requests.pop(request_id, None)
 
-    def get_for_chat(
+    def _drop_expired(self, now: Optional[dt.datetime]) -> None:
+        current = now or dt.datetime.now(dt.timezone.utc)
+        for rid in [rid for rid, req in self._requests.items() if _is_expired(req, current)]:
+            del self._requests[rid]
+
+    def resolve_for_chat(
         self,
         channel: str,
         chat_id: str,
         *,
         reply_to_message_id: str = "",
-    ) -> Optional[PendingOwnerRequest]:
+        now: Optional[dt.datetime] = None,
+    ) -> PendingResolution:
         chat_str = str(chat_id or "")
         reply_str = str(reply_to_message_id or "")
         with self._lock:
+            self._drop_expired(now)
             matches = [
                 req
                 for req in self._requests.values()
                 if req.channel == channel and req.chat_id == chat_str
             ]
         if not matches:
-            return None
+            return PendingResolution()
         if reply_str:
             for req in matches:
                 if (req.ask_message_id and req.ask_message_id == reply_str) or req.request_id == reply_str:
-                    return req
-        return matches[-1]
+                    return PendingResolution(request=req, replied_to_request=True)
+        if len(matches) == 1:
+            return PendingResolution(request=matches[0])
+        return PendingResolution(ambiguous=True)
+
+    def get_for_chat(
+        self,
+        channel: str,
+        chat_id: str,
+        *,
+        reply_to_message_id: str = "",
+        now: Optional[dt.datetime] = None,
+    ) -> Optional[PendingOwnerRequest]:
+        """The single unambiguous pending request for the chat, else ``None`` (also when ambiguous)."""
+        return self.resolve_for_chat(
+            channel, chat_id, reply_to_message_id=reply_to_message_id, now=now
+        ).request
 
     def list_pending(self) -> list[PendingOwnerRequest]:
         with self._lock:
@@ -162,6 +220,81 @@ def register_pending_request(request: PendingOwnerRequest) -> None:
 
 def clear_pending_request(request_id: str) -> Optional[PendingOwnerRequest]:
     return _DEFAULT_PENDING_STORE.clear(request_id)
+
+
+def is_answer_like(text: Any) -> bool:
+    """True when *text* reads as a short yes/no answer (the only non-reply text intake may take over)."""
+    if not isinstance(text, str):
+        return False
+    t = text.strip()
+    if not t or len(t) > 400:
+        return False
+    norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", "", t.lower().replace("\u2019", "").replace("'", ""))).strip()
+    return bool(_ANSWER_RE.match(norm))
+
+
+def ambiguous_pending_outcome() -> IntakeOutcome:
+    """Decline a bare answer when several requests are pending and none is named by reply."""
+    logger.info("Owner approval intake declined (code=ambiguous-pending)")
+    return IntakeOutcome(
+        status="declined",
+        code="ambiguous-pending",
+        reply_text=(
+            "Approval not recorded (ambiguous-pending). More than one request is waiting: "
+            "reply directly to the request you mean."
+        ),
+    )
+
+
+def register_exec_approval_request(
+    approval_data: Mapping[str, Any],
+    *,
+    config: OwnerIntakeConfig,
+    chat_id: Any,
+    platform: str,
+    chat_type: str,
+    message_id: Any = "",
+    store: Optional[PendingRequestStore] = None,
+    now: Optional[dt.datetime] = None,
+) -> Optional[PendingOwnerRequest]:
+    """Register the pending owner request for an approval Hermes just asked in a Telegram private chat.
+
+    Inert unless the intake flag is on and the ask went to a Telegram private chat. ``approval_data``
+    must already carry the REDACTED command/description. Never raises (best effort, fail closed)."""
+    try:
+        if not config.enabled or str(platform) != "telegram" or str(chat_type) not in ("dm", "private"):
+            return None
+        chat_str = _id_str(chat_id)
+        if not chat_str:
+            return None
+        command = str(approval_data.get("command") or "").strip()
+        description = str(approval_data.get("description") or "").strip()
+        question = f"Run command: {command}" + (f" ({description})" if description else "")
+        request = PendingOwnerRequest(
+            request_id=str(approval_data.get("request_id") or f"req-{uuid.uuid4().hex[:16]}"),
+            channel="telegram",
+            chat_id=chat_str,
+            asked_at=(now or dt.datetime.now(dt.timezone.utc)).isoformat(),
+            target=str(approval_data.get("target") or "hermes-exec-approval"),
+            step=str(approval_data.get("step") or "run-command"),
+            question=question[:_MAX_QUESTION_CHARS],
+            asked_by=config.taken_by,
+            issue_id=str(approval_data.get("issue_id") or config.default_issue_id or ""),
+            hard_line=str(approval_data["hard_line"]) if approval_data.get("hard_line") else None,
+            ask_message_id=_id_str(message_id),
+        )
+        (store or _DEFAULT_PENDING_STORE).register(request)
+        return request
+    except Exception as exc:
+        logger.warning("Owner approval pending registration failed (err=%s)", type(exc).__name__)
+        return None
+
+
+def extract_text(raw_update: Any) -> str:
+    """Return the raw Telegram message text from a raw update/message, else ``""``."""
+    msg, _ = _unwrap_raw_telegram_message(raw_update)
+    raw_text = _get_field(msg, "text") if msg is not None else None
+    return raw_text if isinstance(raw_text, str) else ""
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +342,7 @@ def _parse_intake_block(doc: Any) -> OwnerIntakeConfig:
         hub_token_env=_str_opt(block, "hub_token_env"),
         bot_ids=bot_ids,
         http_timeout_s=http_timeout_s,
+        default_issue_id=_str_opt(block, "default_issue_id"),
     )
 
 
@@ -629,7 +763,19 @@ def _should_reply_in_chat(
 # ---------------------------------------------------------------------------
 
 
-def handle_telegram_update(
+def handle_telegram_update(raw_update: Any, pending: PendingOwnerRequest, **kwargs: Any) -> IntakeOutcome:
+    """Process one RAW Telegram update against a pending owner request; fail closed on any error.
+
+    Unexpected failures (store corruption, ``ar.Refused``, ``OSError`` ...) return ``unavailable``
+    and log only the error type, never the owner's words."""
+    try:
+        return _handle_telegram_update(raw_update, pending, **kwargs)
+    except Exception as exc:
+        logger.warning("Owner approval intake failed closed (code=intake-error, err=%s)", type(exc).__name__)
+        return IntakeOutcome(status="unavailable", code="intake-error")
+
+
+def _handle_telegram_update(
     raw_update: Any,
     pending: PendingOwnerRequest,
     *,

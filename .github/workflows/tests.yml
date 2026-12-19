@@ -55,6 +55,17 @@ jobs:
         with:
           ref: ${{ inputs.commit }}
 
+      - name: Checkout ai-rules (read-only, pinned)
+        # tests/agent/test_owner_approval_intake.py runs its end-to-end cases against the real
+        # channel_approval.py / approval_record.py; without this checkout they skip. Public repo,
+        # pinned to a full SHA, no token and no persisted credentials.
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          repository: BigSimmo/ai-rules
+          ref: 368596195145953898355496c4d4f3c9213e2aa2
+          path: ai-rules
+          persist-credentials: false
+
       - name: Install ripgrep (prebuilt binary)
         run: |
           set -euo pipefail
@@ -119,6 +130,7 @@ jobs:
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_WORKERS: 32
           HERMES_TEST_FILE_TIMEOUT: 600
+          AI_RULES_DIR: ${{ github.workspace }}/ai-rules
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""

@@ -1193,23 +1193,32 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         if not intake_cfg.enabled:
             return None
         pending_store = getattr(self, "_owner_approval_pending_store", None) or _oai.get_default_pending_store()
-        raw_message = getattr(event, "raw_message", None)
-        if raw_message is None:
-            if pending_store.get_for_chat("telegram", str(getattr(source, "chat_id", "") or "")) is not None:
-                _oai.logger.warning("Owner approval intake refused: missing raw Telegram update (code=missing-raw-update)")
-            return None
-        raw_chat_id = _oai.extract_chat_id(raw_message) or str(getattr(source, "chat_id", "") or "")
-        reply_to_msg_id = _oai.extract_reply_to_message_id(raw_message)
-        pending = pending_store.get_for_chat(
-            "telegram",
-            raw_chat_id,
-            reply_to_message_id=reply_to_msg_id,
-        )
-        if pending is None:
-            return None
-        http_post = getattr(self, "_owner_approval_http_post", None)
         now_fn = getattr(self, "_owner_approval_now", None)
         now_val = now_fn() if callable(now_fn) else None
+        chat_fallback = str(getattr(source, "chat_id", "") or "")
+        raw_message = getattr(event, "raw_message", None)
+        if raw_message is None:
+            if pending_store.get_for_chat("telegram", chat_fallback, now=now_val) is not None:
+                _oai.logger.warning("Owner approval intake refused: missing raw Telegram update (code=missing-raw-update)")
+            return None
+        raw_chat_id = _oai.extract_chat_id(raw_message) or chat_fallback
+        resolution = pending_store.resolve_for_chat(
+            "telegram",
+            raw_chat_id,
+            reply_to_message_id=_oai.extract_reply_to_message_id(raw_message),
+            now=now_val,
+        )
+        pending = resolution.request
+        if pending is None and not resolution.ambiguous:
+            return None
+        # While a request is pending, only a reply to it or a yes/no-looking message is taken over;
+        # everything else goes to the agent untouched.
+        if not (resolution.replied_to_request or _oai.is_answer_like(_oai.extract_text(raw_message))):
+            return None
+        if pending is None:
+            # Several pending and none named by reply: a bare answer is declined, never guessed.
+            return _oai.ambiguous_pending_outcome().reply_text
+        http_post = getattr(self, "_owner_approval_http_post", None)
         outcome = await asyncio.to_thread(
             _oai.handle_telegram_update,
             raw_message,

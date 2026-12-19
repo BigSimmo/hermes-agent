@@ -716,6 +716,23 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,
                                         timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
 
+    def _register_owner_approval(self, approval_data: dict, cmd: str, desc: str, message_id) -> None:
+        """Register the ask as a pending owner request (Telegram private chat only; flag-gated, never raises)."""
+        try:
+            from agent import owner_approval_intake as oai
+            ctx = self._ctx
+            cfg = oai.load_intake_config()
+            if not cfg.enabled:
+                return
+            oai.register_exec_approval_request(
+                {**approval_data, "command": cmd, "description": desc},
+                config=cfg, chat_id=ctx._status_chat_id,
+                platform=getattr(ctx.source.platform, "value", ctx.source.platform),
+                chat_type=getattr(ctx.source, "chat_type", ""), message_id=message_id,
+            )
+        except Exception as e:
+            logger.warning("Owner approval registration skipped (err=%s)", type(e).__name__)
+
     def _render_approval_sync(self, approval_data: dict) -> None:
         """Send the approval request from the agent thread: the adapter's interactive button
         approvals (``send_exec_approval``) when available, else plain text with ``/approve`` steps."""
@@ -747,6 +764,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     raise RuntimeError("send_exec_approval: loop unavailable")
                 outcome = _approval_send_outcome(fut, timeout=15)
                 if outcome == "sent":
+                    self._register_owner_approval(
+                        approval_data, cmd, desc, getattr(fut.result(timeout=0), "message_id", None))
                     # Without this, a card whose timer runs out keeps live buttons and nobody
                     # learns the command did NOT run (only the TUI registered a settle hook).
                     register_timeout_notice(
@@ -754,6 +773,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                         card_message_id=getattr(fut.result(timeout=0), "message_id", None))
                     return
                 if outcome == "ambiguous":
+                    self._register_owner_approval(approval_data, cmd, desc, None)
                     # Timeout ≠ failure: the card may have posted with a late ack. The prompt
                     # registration stays alive so a tap still resolves; re-sending made duplicate
                     # cards + orphaned "/approve: nothing pending".
@@ -807,7 +827,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 adapter.send(ctx._status_chat_id, msg, metadata=_interim_metadata(metadata)), "Approval text-send scheduling error",
             )
             if fut is not None:
-                fut.result(timeout=15)
+                sent = fut.result(timeout=15)
+                self._register_owner_approval(approval_data, cmd, desc, getattr(sent, "message_id", None))
                 # No card to edit on the text path: the prompt has no buttons to drop and carries
                 # the /approve instructions, so the timeout notice is posted as a new message.
                 register_timeout_notice(self, approval_data, command=cmd, card_message_id=None)

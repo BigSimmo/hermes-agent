@@ -339,3 +339,6 @@ infografico/
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+
+# CI-only read-only ai-rules checkout (tests.yml; owner-approval intake tests)
+/ai-rules/

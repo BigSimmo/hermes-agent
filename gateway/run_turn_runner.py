@@ -747,6 +747,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     raise RuntimeError("send_exec_approval: loop unavailable")
                 outcome = _approval_send_outcome(fut, timeout=15)
                 if outcome == "sent":
+                    self._register_owner_ask(
+                        approval_data, desc, cmd, getattr(fut.result(timeout=0), "message_id", None))
                     # Without this, a card whose timer runs out keeps live buttons and nobody
                     # learns the command did NOT run (only the TUI registered a settle hook).
                     register_timeout_notice(
@@ -811,8 +813,36 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # No card to edit on the text path: the prompt has no buttons to drop and carries
                 # the /approve instructions, so the timeout notice is posted as a new message.
                 register_timeout_notice(self, approval_data, command=cmd, card_message_id=None)
+                self._register_owner_ask(approval_data, desc, cmd, getattr(fut.result(timeout=0), "message_id", None))
         except Exception as e:
             logger.error("Failed to send approval request: %s", e)
+
+    def _register_owner_ask(self, approval_data: dict, description: str, command: str, message_id) -> None:
+        """Register this approval ask as a pending owner request (JOSA-1126 intake) so the owner's typed
+        reply in a Telegram private chat can be recorded. Inert while ``approvals.owner_intake`` is off;
+        never raises into the approval flow."""
+        try:
+            from agent import owner_approval_intake as oai
+            ctx = self._ctx
+            source = ctx.source
+            if getattr(getattr(source, "platform", None), "value", None) != "telegram":
+                return
+            config = oai.load_intake_config()
+            if not config.enabled:
+                return
+            oai.register_owner_ask(
+                config=config, channel="telegram", chat_id=str(source.chat_id or ""),
+                chat_type=str(getattr(source, "chat_type", "") or ""),
+                request_id=str(approval_data.get("request_id") or ""),
+                ask_message_id=str(message_id or ""),
+                question=f"{description}: {command}"[:500],
+                target=str(approval_data.get("pattern_key") or "command"),
+                step="run-command", asked_by=config.taken_by or "hermes-local",
+                issue_id=str(approval_data.get("issue_id") or ""),
+                hard_line=approval_data.get("hard_line") or None,
+            )
+        except Exception as exc:
+            logger.debug("owner approval registration skipped (%s)", type(exc).__name__)
 
     # ── run_sync phases ─────────────────────────────────────────────────────────────────────
 

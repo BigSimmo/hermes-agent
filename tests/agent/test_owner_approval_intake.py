@@ -656,3 +656,228 @@ async def test_gateway_hook_rejects_internal_and_missing_raw_message(intake_env)
 
     assert _read_store(intake_env.store_path) == []
     assert intake_env.posts == []
+
+
+# ---------------------------------------------------------------------------
+# 6. JOSA-1163: ambiguity, expiry, takeover filter, fail-closed, ask wiring
+# ---------------------------------------------------------------------------
+
+
+def _store_with(*reqs: oai.PendingOwnerRequest) -> oai.PendingRequestStore:
+    store = oai.PendingRequestStore()
+    for r in reqs:
+        store.register(r)
+    return store
+
+
+def test_two_pending_without_reply_is_ambiguous_and_reply_selects_one():
+    a = _pending(request_id="req-a", ask_message_id="40")
+    b = _pending(request_id="req-b", ask_message_id="41")
+    store = _store_with(a, b)
+    assert store.get_for_chat("telegram", OWNER_ID, now=NOW) is None
+    assert store.lookup_for_chat("telegram", OWNER_ID, now=NOW) == (None, True)
+    assert store.get_for_chat("telegram", OWNER_ID, reply_to_message_id="40", now=NOW) is a
+    assert store.get_for_chat("telegram", OWNER_ID, reply_to_message_id="req-b", now=NOW) is b
+    # a reply to some other message still does not pick one
+    assert store.lookup_for_chat("telegram", OWNER_ID, reply_to_message_id="999", now=NOW) == (None, True)
+
+
+def test_single_pending_still_resolves_without_reply():
+    a = _pending()
+    assert _store_with(a).get_for_chat("telegram", OWNER_ID, now=NOW) is a
+
+
+def test_pending_expires_after_24h_and_is_dropped():
+    fresh = _pending(request_id="fresh", asked_at=(NOW - dt.timedelta(hours=23)).isoformat())
+    stale = _pending(request_id="stale", asked_at=(NOW - dt.timedelta(hours=24, seconds=1)).isoformat())
+    store = _store_with(stale, fresh)
+    # the stale one is dropped, so the fresh one is no longer ambiguous
+    assert store.get_for_chat("telegram", OWNER_ID, now=NOW) is fresh
+    assert [r.request_id for r in store.list_pending()] == ["fresh"]
+    later = NOW + dt.timedelta(hours=2)
+    assert store.get_for_chat("telegram", OWNER_ID, now=later) is None
+    assert store.list_pending() == []
+
+
+def test_pending_with_unusable_asked_at_is_dropped():
+    for bad in ("not-a-date", "2026-12-19T10:00:00", ""):
+        store = _store_with(_pending(asked_at=bad))
+        assert store.get_for_chat("telegram", OWNER_ID, now=NOW) is None
+        assert store.list_pending() == []
+
+
+@pytest.mark.parametrize("text", ["yes", "Yes, restart it", "ok", "approved", "no", "No, don\u2019t", "don't", "cancel that", "go ahead"])
+def test_is_decision_text_true(text):
+    assert oai.is_decision_text(text)
+
+
+@pytest.mark.parametrize("text", ["", "   ", "what is the weather", "tell me about yesterday", "restart it", "nothing much", None, "x" * 500])
+def test_is_decision_text_false(text):
+    assert not oai.is_decision_text(text)
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("exc_factory", [
+    lambda ca: OSError("SECRET_PHRASE disk"),
+    lambda ca: ca.ar.Refused("bad-record", "SECRET_PHRASE"),
+    lambda ca: ValueError("SECRET_PHRASE"),
+])
+def test_unexpected_errors_fail_closed_and_log_only_type(intake_env, caplog, exc_factory):
+    cfg = intake_env.make_config()
+    ca = oai.load_channel_approval(AI_RULES_DIR)
+
+    def boom(*a, **k):
+        raise exc_factory(ca)
+
+    with patch.object(ca, "take_approval", boom), caplog.at_level("DEBUG", logger=oai.logger.name):
+        outcome = oai.handle_telegram_update(
+            _tg_update(text="yes, restart it"), _pending(), config=cfg, http_post=intake_env.http_post, now=NOW)
+    assert outcome.status == "unavailable"
+    assert outcome.record is None
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SECRET_PHRASE" not in logged
+    assert any(n in logged for n in ("OSError", "Refused", "ValueError"))
+    assert intake_env.posts == []
+
+
+@requires_ai_rules
+def test_corrupt_record_store_fails_closed(intake_env):
+    intake_env.store_path.write_text("{not json\n\x00\x01garbage\n", encoding="utf-8")
+    outcome = oai.handle_telegram_update(
+        _tg_update(text="yes, restart it"), _pending(), config=intake_env.make_config(),
+        http_post=intake_env.http_post, now=NOW)
+    assert outcome.status == "unavailable"
+    assert intake_env.posts == []
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_ambiguous_bare_yes_declined_without_record(intake_env):
+    store = _store_with(_pending(request_id="req-a", ask_message_id="40"), _pending(request_id="req-b", ask_message_id="41"))
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    event, source = _make_gateway_event(_tg_update(text="yes"), text="yes")
+    reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is not None and "ambiguous-pending" in reply
+    assert _read_store(intake_env.store_path) == []
+    assert intake_env.posts == []
+    assert len(store.list_pending()) == 2
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_reply_to_one_of_two_records_that_one(intake_env):
+    store = _store_with(_pending(request_id="req-a", ask_message_id="40"), _pending(request_id="req-b", ask_message_id="41"))
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    raw = _tg_update(text="yes, restart it", reply_to_message={"message_id": 41})
+    event, source = _make_gateway_event(raw)
+    reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is not None and "Approval recorded" in reply
+    assert [r.request_id for r in store.list_pending()] == ["req-a"]
+    assert len(_read_store(intake_env.store_path)) == 1
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_unrelated_text_passes_to_agent_while_pending(intake_env):
+    store = _store_with(_pending())
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    with patch.object(oai, "handle_telegram_update", wraps=oai.handle_telegram_update) as spy:
+        event, source = _make_gateway_event(_tg_update(text="what is the weather today"), text="what is the weather today")
+        assert await gw._hm_pending_reply_intercepts(event, source, "k") is None
+        spy.assert_not_called()
+        # a reply to the ask, even with other words, IS taken over (and declined: not affirmative)
+        raw = _tg_update(text="what is the weather today", reply_to_message={"message_id": 40})
+        event, source = _make_gateway_event(raw, text="what is the weather today")
+        reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+        spy.assert_called_once()
+    assert reply is not None
+    assert _read_store(intake_env.store_path) == []
+    assert len(store.list_pending()) == 1
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_negative_text_is_taken_over(intake_env):
+    store = _store_with(_pending())
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    event, source = _make_gateway_event(_tg_update(text="no, do not"), text="no, do not")
+    reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is not None
+    assert _read_store(intake_env.store_path) == []
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_unexpected_error_fails_closed_to_agent(intake_env, caplog):
+    store = _store_with(_pending())
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_now = lambda: NOW
+    event, source = _make_gateway_event(_tg_update(text="yes"), text="yes")
+    with patch.object(oai, "handle_telegram_update", side_effect=RuntimeError("SECRET_PHRASE")), \
+            caplog.at_level("DEBUG", logger=oai.logger.name):
+        assert await gw._hm_pending_reply_intercepts(event, source, "k") is None
+    assert "SECRET_PHRASE" not in "\n".join(r.getMessage() for r in caplog.records)
+    assert len(store.list_pending()) == 1
+
+
+def _ask_kwargs(store, **over):
+    base = dict(
+        config=oai.OwnerIntakeConfig(enabled=True), channel="telegram", chat_id=OWNER_ID, chat_type="dm",
+        request_id="req-w1", ask_message_id="77", question="Run test command?", target="test-pattern",
+        step="run-command", asked_by="hermes-local", issue_id="JOSA-9999", store=store, now=NOW)
+    base.update(over)
+    return base
+
+
+def test_register_owner_ask_registers_private_telegram_ask():
+    store = oai.PendingRequestStore()
+    req = oai.register_owner_ask(**_ask_kwargs(store))
+    assert req is not None
+    assert store.get_for_chat("telegram", OWNER_ID, reply_to_message_id="77", now=NOW) is req
+    assert (req.question, req.target, req.step, req.issue_id) == ("Run test command?", "test-pattern", "run-command", "JOSA-9999")
+
+
+@pytest.mark.parametrize("over", [
+    dict(config=oai.OwnerIntakeConfig(enabled=False)),
+    dict(channel="discord"),
+    dict(chat_type="group"),
+    dict(chat_id=GROUP_CHAT_ID),
+    dict(issue_id=""),
+    dict(request_id=""),
+    dict(question=""),
+])
+def test_register_owner_ask_is_inert_when_unsafe(over):
+    store = oai.PendingRequestStore()
+    assert oai.register_owner_ask(**_ask_kwargs(store, **over)) is None
+    assert store.list_pending() == []
+
+
+def test_turn_runner_registers_ask_only_when_enabled(monkeypatch):
+    from gateway.run_turn_runner import TurnRunner
+    store = oai.PendingRequestStore()
+    monkeypatch.setattr(oai, "_DEFAULT_PENDING_STORE", store)
+    source = SimpleNamespace(platform=Platform.TELEGRAM, chat_id=OWNER_ID, chat_type="dm")
+    runner = SimpleNamespace(_ctx=SimpleNamespace(source=source))
+    data = {"request_id": "req-w2", "pattern_key": "p", "issue_id": "JOSA-9999"}
+
+    monkeypatch.setattr(oai, "load_intake_config", lambda *a, **k: oai.OwnerIntakeConfig(enabled=False))
+    TurnRunner._register_owner_ask(runner, data, "desc", "cmd", 55)
+    assert store.list_pending() == []
+
+    monkeypatch.setattr(oai, "load_intake_config", lambda *a, **k: oai.OwnerIntakeConfig(enabled=True))
+    TurnRunner._register_owner_ask(runner, data, "desc", "cmd", 55)
+    [req] = store.list_pending()
+    assert (req.request_id, req.ask_message_id, req.chat_id) == ("req-w2", "55", OWNER_ID)
+
+    runner._ctx.source = SimpleNamespace(platform=Platform.DISCORD, chat_id=OWNER_ID, chat_type="dm")
+    store.clear("req-w2")
+    TurnRunner._register_owner_ask(runner, data, "desc", "cmd", 55)
+    assert store.list_pending() == []

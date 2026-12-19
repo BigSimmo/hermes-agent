@@ -1193,39 +1193,54 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         if not intake_cfg.enabled:
             return None
         pending_store = getattr(self, "_owner_approval_pending_store", None) or _oai.get_default_pending_store()
-        raw_message = getattr(event, "raw_message", None)
-        if raw_message is None:
-            if pending_store.get_for_chat("telegram", str(getattr(source, "chat_id", "") or "")) is not None:
-                _oai.logger.warning("Owner approval intake refused: missing raw Telegram update (code=missing-raw-update)")
-            return None
-        raw_chat_id = _oai.extract_chat_id(raw_message) or str(getattr(source, "chat_id", "") or "")
-        reply_to_msg_id = _oai.extract_reply_to_message_id(raw_message)
-        pending = pending_store.get_for_chat(
-            "telegram",
-            raw_chat_id,
-            reply_to_message_id=reply_to_msg_id,
-        )
-        if pending is None:
-            return None
-        http_post = getattr(self, "_owner_approval_http_post", None)
         now_fn = getattr(self, "_owner_approval_now", None)
         now_val = now_fn() if callable(now_fn) else None
-        outcome = await asyncio.to_thread(
-            _oai.handle_telegram_update,
-            raw_message,
-            pending,
-            config=intake_cfg,
-            inbound=True,
-            edited_override=bool(getattr(event, "edit_revision", None)),
-            http_post=http_post,
-            now=now_val,
-        )
-        if outcome.status == "accepted":
-            pending_store.clear(pending.request_id)
-            return outcome.reply_text
-        if outcome.status in ("declined", "delivery_failed"):
-            return outcome.reply_text
-        return None
+        try:
+            raw_message = getattr(event, "raw_message", None)
+            if raw_message is None:
+                if pending_store.get_for_chat(
+                    "telegram", str(getattr(source, "chat_id", "") or ""), now=now_val
+                ) is not None:
+                    _oai.logger.warning("Owner approval intake refused: missing raw Telegram update (code=missing-raw-update)")
+                return None
+            raw_chat_id = _oai.extract_chat_id(raw_message) or str(getattr(source, "chat_id", "") or "")
+            reply_to_msg_id = _oai.extract_reply_to_message_id(raw_message)
+            pending, ambiguous = pending_store.lookup_for_chat(
+                "telegram", raw_chat_id, reply_to_message_id=reply_to_msg_id, now=now_val
+            )
+            if pending is None and not ambiguous:
+                return None
+            # Take over only a message that replies to the pending request or reads as a yes/no;
+            # everything else is ordinary conversation for the agent.
+            replies_to_pending = bool(reply_to_msg_id) and not ambiguous and _oai.pending_matches_reply(
+                pending, reply_to_msg_id
+            )
+            if not (replies_to_pending or _oai.is_decision_text(getattr(event, "text", ""))):
+                return None
+            if ambiguous:
+                return _oai.ambiguous_pending_outcome().reply_text
+            http_post = getattr(self, "_owner_approval_http_post", None)
+            outcome = await asyncio.to_thread(
+                _oai.handle_telegram_update,
+                raw_message,
+                pending,
+                config=intake_cfg,
+                inbound=True,
+                edited_override=bool(getattr(event, "edit_revision", None)),
+                http_post=http_post,
+                now=now_val,
+            )
+            if outcome.status == "accepted":
+                pending_store.clear(pending.request_id)
+                return outcome.reply_text
+            if outcome.status in ("declined", "delivery_failed"):
+                return outcome.reply_text
+            return None
+        except Exception as exc:
+            # Fail closed: never leak the error text (it may carry the owner's words); the
+            # message then flows to the agent like any other.
+            _oai.logger.warning("Owner approval intake failed closed (code=intake-error, err=%s)", type(exc).__name__)
+            return None
 
     async def _hm_pending_reply_intercepts(
         self, event: MessageEvent, source: SessionSource, _quick_key: str

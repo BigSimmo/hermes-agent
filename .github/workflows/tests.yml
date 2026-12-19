@@ -55,6 +55,17 @@ jobs:
         with:
           ref: ${{ inputs.commit }}
 
+      - name: Fetch ai-rules (public) for owner-approval intake tests
+        # tests/agent/test_owner_approval_intake.py loads channel_approval.py from this
+        # checkout via AI_RULES_DIR; without it ~35 of its tests skip. Cloned under
+        # RUNNER_TEMP so the repo checkout stays clean.
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/BigSimmo/ai-rules.git "$RUNNER_TEMP/ai-rules"
+          test -f "$RUNNER_TEMP/ai-rules/channel_approval.py"
+          test -f "$RUNNER_TEMP/ai-rules/approval_record.py"
+          echo "AI_RULES_DIR=$RUNNER_TEMP/ai-rules" >> "$GITHUB_ENV"
+
       - name: Install ripgrep (prebuilt binary)
         run: |
           set -euo pipefail

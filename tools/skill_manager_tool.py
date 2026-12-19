@@ -715,6 +715,11 @@ def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
 
 def apply_skill_pending(payload: dict[str, Any]) -> str:
     """Replay a staged skill write, bypassing the gate (the /skills approve handler)."""
+    if payload.get("action") == "batch":
+        from tools import write_approval as wa
+        refusal = wa.verify_batch_manifest(payload)
+        if refusal:
+            return tool_error(f"batch refused, nothing written: {refusal}", success=False)
     token = _skill_gate_bypass.set(True)
     try:
         return _skill_manage_from(payload)

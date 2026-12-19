@@ -12,6 +12,7 @@ interactive CLI only) or **stages** the write under
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -392,6 +393,69 @@ def _fold_staged(staged: dict[str, dict[str, str]], action: str, name: str,
         files.pop(label, None)
 
 
+_ABSENT = "<absent>"
+_REMOVED = "<removed>"
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def batch_manifest(operations: list) -> dict[str, Any]:
+    """Review manifest for a skill batch: ``files`` (path -> sha256 of the content the batch leaves
+    there, or a removed marker), ``bases`` (path -> sha256 of the current on-disk bytes, or an
+    absent marker), ``ops`` (sha256 of the canonical operations) and one ``digest`` over all of it."""
+    ops = [op for op in (operations or []) if isinstance(op, dict)]
+    staged: dict[str, dict[str, str]] = {}
+    touched: list[str] = []
+    bases: dict[str, str] = {}
+    for op in ops:
+        name, action = op.get("name") or "", op.get("action", "")
+        label = "SKILL.md" if action in {"create", "edit", "delete"} else (op.get("file_path") or "SKILL.md")
+        key = f"{name}/{label}"
+        if key not in bases:
+            touched.append(key)
+            skill_dir = _find_skill_path(name)
+            p = skill_dir / label if skill_dir else None
+            bases[key] = _sha(p.read_bytes()) if p is not None and p.is_file() else _ABSENT
+        _fold_staged(staged, action, name, op)
+    files = {}
+    for k in touched:
+        name, label = k.split("/", 1)
+        content = staged.get(name, {}).get(label)
+        files[k] = _REMOVED if content is None else _sha(content.encode("utf-8"))
+    ops_sha = _sha(json.dumps(ops, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    digest = _sha(json.dumps({"files": files, "bases": bases, "ops": ops_sha}, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8"))
+    return {"files": files, "bases": bases, "ops": ops_sha, "digest": digest}
+
+
+def verify_batch_manifest(payload: dict[str, Any]) -> Optional[str]:
+    """None when the batch still matches what was staged; else the reason to refuse the WHOLE
+    batch (first offending file named). Legacy payloads with no manifest are refused."""
+    m = payload.get("manifest")
+    if not isinstance(m, dict) or not all(k in m for k in ("files", "bases", "ops", "digest")):
+        return "batch has no review manifest (staged before manifests existed) - re-stage it"
+    cur = batch_manifest(payload.get("operations") or [])
+    for path in cur["files"]:
+        if path not in m["files"]:
+            return f"{path}: in the payload but missing from the reviewed manifest"
+    for path in m["files"]:
+        if path not in cur["files"]:
+            return f"{path}: in the reviewed manifest but missing from the payload"
+    for path, sha in cur["files"].items():
+        if m["files"][path] != sha:
+            return f"{path}: proposed content differs from what was reviewed"
+    for path, sha in cur["bases"].items():
+        if m["bases"].get(path) != sha:
+            return f"{path}: on-disk content changed since the batch was staged"
+    if cur["ops"] != m["ops"]:
+        return "operations differ from what was reviewed"
+    if cur["digest"] != m["digest"]:
+        return "batch digest does not match the reviewed manifest"
+    return None
+
+
 def _batch_pending_diff(payload: dict[str, Any]) -> str:
     """Per-op diffs for a staged ``batch`` payload (skill_manage operations[]). Ops apply in
     order, so each op reuses the single-op path above with the earlier ops' staged content as
@@ -410,4 +474,7 @@ def _batch_pending_diff(payload: dict[str, Any]) -> str:
         diff = skill_pending_diff({"payload": {**op, "name": op_name}}, staged)
         parts.append(f"## op {i + 1}/{total}: {gist}\n\n{diff}")
         _fold_staged(staged, op_action, op_name, op)
-    return "\n\n".join(parts) or "(empty batch)"
+    m = payload.get("manifest")
+    head = (f"batch digest: {m['digest'][:12]}" if isinstance(m, dict) and m.get("digest")
+            else "batch digest: none (legacy pending write - re-stage before approving)")
+    return head + "\n\n" + ("\n\n".join(parts) or "(empty batch)")

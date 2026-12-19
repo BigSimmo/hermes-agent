@@ -1680,6 +1680,21 @@ DEFAULT_CONFIG = {
         # / Cancel via tools.slash_confirm; native buttons on Telegram/ Discord/Slack). "Always
         # Approve" → false. HERMES_TUI_NO_CONFIRM=1 skips the TUI modal.
         "destructive_slash_confirm": True,
+        # Shared signed owner-approval intake over Telegram private chat (ai-rules channel_approval).
+        # Default off; runtime paths/endpoints are supplied per host (never stored in the repo).
+        "owner_intake": {
+            "enabled": False,
+            "taken_by": "",
+            "ai_rules_path": "",
+            "allowlist_path": "",
+            "signing_key_path": "",
+            "key_id": "k1",
+            "record_store_path": "",
+            "paperclip_endpoint": "",
+            "paperclip_token_env": "",
+            "hub_endpoint": "",
+            "hub_token_env": "",
+        },
     },
     # Permanently allowed dangerous command patterns (added via "always" approval).
     "command_allowlist": [],

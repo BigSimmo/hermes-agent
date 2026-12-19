@@ -1,0 +1,742 @@
+"""Telegram owner-approval intake on the shared ai-rules signed record (JOSA-1126).
+
+Builds an ai-rules ``channel_approval.ChannelEvent`` strictly from a RAW Telegram update
+(never from Hermes-generated text), delegates validation and Ed25519 record signing to
+``channel_approval.take_approval``, and delivers the signed record to Paperclip
+(``[OWNER-APPROVAL v2] {json}``) and optionally the hub (``POST /api/approvals``).
+
+Default off behind ``approvals.owner_intake.enabled``. No real ids, hosts, or keys live
+in this module; every path and endpoint is supplied from runtime configuration.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import importlib.util
+import json
+import logging
+import os
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable, Optional
+
+logger = logging.getLogger(__name__)
+
+OWNER_APPROVAL_V2_MARKER = "[OWNER-APPROVAL v2]"
+_VALID_TAKEN_BY = frozenset({"hermes-local", "hermes-cloud"})
+_SILENT_DECLINE_CODES = frozenset({
+    "sender-not-allowlisted",
+    "not-private-chat",
+    "wrong-chat",
+    "bot-author",
+    "not-inbound",
+    "unknown-channel",
+    "unknown-agent",
+})
+
+HttpPostFn = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
+SinkFn = Callable[[dict[str, Any]], None]
+
+_IMPORT_LOCK = threading.RLock()
+_CONFIG_CACHE_LOCK = threading.RLock()
+_CONFIG_CACHE: dict[str, tuple[int, int, "OwnerIntakeConfig"]] = {}
+
+
+class IntakeUnavailable(RuntimeError):
+    """Configuration, ai-rules checkout, or signing key is unavailable (fail closed)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class OwnerIntakeConfig:
+    """Runtime configuration for Telegram owner-approval intake (default off)."""
+
+    enabled: bool = False
+    taken_by: str = ""
+    ai_rules_path: str = ""
+    allowlist_path: str = ""
+    signing_key_path: str = ""
+    key_id: str = "k1"
+    record_store_path: str = ""
+    paperclip_endpoint: str = ""
+    paperclip_token_env: str = ""
+    hub_endpoint: str = ""
+    hub_token_env: str = ""
+    bot_ids: tuple[str, ...] = ()
+    http_timeout_s: float = 10.0
+
+
+@dataclass(frozen=True)
+class PendingOwnerRequest:
+    """A pending owner approval request asked in a Telegram private chat."""
+
+    request_id: str
+    channel: str
+    chat_id: str
+    asked_at: str
+    target: str
+    step: str
+    question: str
+    asked_by: str
+    issue_id: str
+    hard_line: Optional[str] = None
+    ask_message_id: str = ""
+
+
+@dataclass(frozen=True)
+class IntakeOutcome:
+    """Structured result of handling one Telegram update against a pending owner request."""
+
+    status: str  # "disabled" | "accepted" | "declined" | "delivery_failed" | "unavailable"
+    code: str = ""
+    record: Optional[dict[str, Any]] = None
+    reply_text: Optional[str] = None
+    failed_sinks: dict[str, str] = field(default_factory=dict)
+
+
+class PendingRequestStore:
+    """In-memory registry of pending owner requests keyed by request_id."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._requests: dict[str, PendingOwnerRequest] = {}
+
+    def register(self, request: PendingOwnerRequest) -> None:
+        with self._lock:
+            self._requests[request.request_id] = request
+
+    def clear(self, request_id: str) -> Optional[PendingOwnerRequest]:
+        with self._lock:
+            return self._requests.pop(request_id, None)
+
+    def get_for_chat(
+        self,
+        channel: str,
+        chat_id: str,
+        *,
+        reply_to_message_id: str = "",
+    ) -> Optional[PendingOwnerRequest]:
+        chat_str = str(chat_id or "")
+        reply_str = str(reply_to_message_id or "")
+        with self._lock:
+            matches = [
+                req
+                for req in self._requests.values()
+                if req.channel == channel and req.chat_id == chat_str
+            ]
+        if not matches:
+            return None
+        if reply_str:
+            for req in matches:
+                if (req.ask_message_id and req.ask_message_id == reply_str) or req.request_id == reply_str:
+                    return req
+        return matches[-1]
+
+    def list_pending(self) -> list[PendingOwnerRequest]:
+        with self._lock:
+            return list(self._requests.values())
+
+
+_DEFAULT_PENDING_STORE = PendingRequestStore()
+
+
+def get_default_pending_store() -> PendingRequestStore:
+    return _DEFAULT_PENDING_STORE
+
+
+def register_pending_request(request: PendingOwnerRequest) -> None:
+    _DEFAULT_PENDING_STORE.register(request)
+
+
+def clear_pending_request(request_id: str) -> Optional[PendingOwnerRequest]:
+    return _DEFAULT_PENDING_STORE.clear(request_id)
+
+
+# ---------------------------------------------------------------------------
+# Configuration loading (strict fail-closed, default off)
+# ---------------------------------------------------------------------------
+
+
+def _str_opt(mapping: Mapping[str, Any], key: str, default: str = "") -> str:
+    val = mapping.get(key, default)
+    return val.strip() if isinstance(val, str) else default
+
+
+def _parse_intake_block(doc: Any) -> OwnerIntakeConfig:
+    if not isinstance(doc, Mapping):
+        return OwnerIntakeConfig()
+    approvals = doc.get("approvals")
+    if not isinstance(approvals, Mapping):
+        return OwnerIntakeConfig()
+    block = approvals.get("owner_intake")
+    if not isinstance(block, Mapping):
+        return OwnerIntakeConfig()
+    enabled = block.get("enabled") is True
+    raw_bot_ids = block.get("bot_ids")
+    bot_ids: tuple[str, ...] = ()
+    if isinstance(raw_bot_ids, (list, tuple)):
+        bot_ids = tuple(str(i).strip() for i in raw_bot_ids if str(i).strip())
+    timeout_raw = block.get("http_timeout_s", 10.0)
+    try:
+        http_timeout_s = float(timeout_raw) if not isinstance(timeout_raw, bool) else 10.0
+        if http_timeout_s <= 0:
+            http_timeout_s = 10.0
+    except (TypeError, ValueError):
+        http_timeout_s = 10.0
+    return OwnerIntakeConfig(
+        enabled=enabled,
+        taken_by=_str_opt(block, "taken_by"),
+        ai_rules_path=_str_opt(block, "ai_rules_path"),
+        allowlist_path=_str_opt(block, "allowlist_path"),
+        signing_key_path=_str_opt(block, "signing_key_path"),
+        key_id=_str_opt(block, "key_id", "k1") or "k1",
+        record_store_path=_str_opt(block, "record_store_path"),
+        paperclip_endpoint=_str_opt(block, "paperclip_endpoint"),
+        paperclip_token_env=_str_opt(block, "paperclip_token_env"),
+        hub_endpoint=_str_opt(block, "hub_endpoint"),
+        hub_token_env=_str_opt(block, "hub_token_env"),
+        bot_ids=bot_ids,
+        http_timeout_s=http_timeout_s,
+    )
+
+
+def load_intake_config(
+    config_path: Optional[Path] = None,
+    *,
+    raw_config: Optional[Mapping[str, Any]] = None,
+) -> OwnerIntakeConfig:
+    """Load ``approvals.owner_intake`` from ``config.yaml`` (fail-closed to ``enabled=False``)."""
+    if raw_config is not None:
+        return _parse_intake_block(raw_config)
+    try:
+        if config_path is None:
+            from hermes_constants import get_hermes_home
+            config_path = get_hermes_home() / "config.yaml"
+        if not config_path.is_file():
+            return OwnerIntakeConfig()
+        st = config_path.stat()
+        cache_key = str(config_path.resolve())
+        with _CONFIG_CACHE_LOCK:
+            cached = _CONFIG_CACHE.get(cache_key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2]
+        if st.st_size > 512 * 1024:
+            return OwnerIntakeConfig()
+        text = config_path.read_text(encoding="utf-8-sig")
+        from agent.guard_attestation import _strict_yaml_load
+        doc = _strict_yaml_load(text)
+        parsed = _parse_intake_block(doc)
+        with _CONFIG_CACHE_LOCK:
+            _CONFIG_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, parsed)
+        return parsed
+    except Exception:
+        return OwnerIntakeConfig()
+
+
+# ---------------------------------------------------------------------------
+# Dynamic ai-rules loader and Ed25519 signing-key loader
+# ---------------------------------------------------------------------------
+
+
+def _load_module_from_file(module_name: str, file_path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(module_name, str(file_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot build spec for {module_name}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+def load_channel_approval(ai_rules_path: str) -> ModuleType:
+    """Import ``channel_approval`` from the configured ai-rules checkout; refuse and log one line if missing."""
+    raw_dir = (ai_rules_path or "").strip()
+    if not raw_dir:
+        logger.warning("Owner approval intake refused: ai-rules path is not configured (code=ai-rules-missing)")
+        raise IntakeUnavailable("ai-rules-missing")
+    checkout = Path(raw_dir).expanduser()
+    ar_file = checkout / "approval_record.py"
+    ca_file = checkout / "channel_approval.py"
+    if not (ar_file.is_file() and ca_file.is_file()):
+        logger.warning("Owner approval intake refused: ai-rules checkout missing channel_approval.py (code=ai-rules-missing)")
+        raise IntakeUnavailable("ai-rules-missing")
+
+    resolved_ar = ar_file.resolve()
+    resolved_ca = ca_file.resolve()
+    with _IMPORT_LOCK:
+        existing_ar = sys.modules.get("approval_record")
+        existing_ca = sys.modules.get("channel_approval")
+        if (
+            existing_ar is not None
+            and existing_ca is not None
+            and getattr(existing_ar, "__file__", None)
+            and getattr(existing_ca, "__file__", None)
+            and Path(existing_ar.__file__).resolve() == resolved_ar
+            and Path(existing_ca.__file__).resolve() == resolved_ca
+        ):
+            return existing_ca
+        try:
+            _load_module_from_file("approval_record", resolved_ar)
+            return _load_module_from_file("channel_approval", resolved_ca)
+        except Exception as exc:
+            logger.warning(
+                "Owner approval intake refused: failed to import ai-rules channel_approval (code=ai-rules-import-failed, err=%s)",
+                type(exc).__name__,
+            )
+            raise IntakeUnavailable("ai-rules-import-failed") from exc
+
+
+def load_signing_key(signing_key_path: str) -> Any:
+    """Load an Ed25519 private key from a configured path (PEM, raw 32 bytes, or base64 32 bytes)."""
+    raw_path = (signing_key_path or "").strip()
+    if not raw_path:
+        logger.warning("Owner approval intake refused: signing key path not configured (code=signing-key-unavailable)")
+        raise IntakeUnavailable("signing-key-unavailable")
+    path = Path(raw_path).expanduser()
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        logger.warning("Owner approval intake refused: signing key unreadable (code=signing-key-unavailable)")
+        raise IntakeUnavailable("signing-key-unavailable") from exc
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    try:
+        if b"-----BEGIN" in data:
+            key = load_pem_private_key(data, password=None)
+            if not isinstance(key, Ed25519PrivateKey):
+                raise ValueError("not-ed25519")
+            return key
+        if len(data) == 32:
+            return Ed25519PrivateKey.from_private_bytes(data)
+        decoded = base64.b64decode(data.strip(), validate=True)
+        if len(decoded) == 32:
+            return Ed25519PrivateKey.from_private_bytes(decoded)
+        raise ValueError("unsupported-key-format")
+    except Exception as exc:
+        logger.warning("Owner approval intake refused: invalid Ed25519 signing key (code=signing-key-unavailable)")
+        raise IntakeUnavailable("signing-key-unavailable") from exc
+
+
+# ---------------------------------------------------------------------------
+# RAW Telegram update -> channel_approval.ChannelEvent
+# ---------------------------------------------------------------------------
+
+
+def _get_field(obj: Any, *names: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        for name in names:
+            if name in obj and obj[name] is not None:
+                return obj[name]
+        return None
+    for name in names:
+        val = getattr(obj, name, None)
+        if val is not None:
+            return val
+    return None
+
+
+def _unwrap_raw_telegram_message(raw_update: Any) -> tuple[Any, bool]:
+    """Return ``(message_obj, from_edited_envelope)`` from a raw Telegram Update or Message."""
+    if raw_update is None:
+        return None, False
+    edited = _get_field(raw_update, "edited_message", "edited_channel_post")
+    if edited is not None:
+        return edited, True
+    message = _get_field(raw_update, "message", "channel_post")
+    if message is not None:
+        return message, False
+    return raw_update, False
+
+
+def _id_str(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    return str(value)
+
+
+def _chat_type_str(raw_type: Any) -> str:
+    if raw_type is None:
+        return ""
+    if isinstance(raw_type, Enum):
+        return str(raw_type.value).lower()
+    return str(raw_type).lower()
+
+
+def _date_to_iso_with_tz(raw_date: Any) -> str:
+    if raw_date is None or isinstance(raw_date, bool):
+        return ""
+    if isinstance(raw_date, (int, float)):
+        return dt.datetime.fromtimestamp(raw_date, tz=dt.timezone.utc).isoformat()
+    if isinstance(raw_date, dt.datetime):
+        return raw_date.isoformat()
+    if isinstance(raw_date, str):
+        return raw_date
+    return ""
+
+
+def _present(value: Any) -> bool:
+    """Fail-closed presence check: treats even empty dicts/objects as present."""
+    return value is not None and value is not False and value != "" and value != 0
+
+
+def extract_chat_id(raw_update: Any) -> str:
+    """Return the raw Telegram ``chat.id`` string from a raw update/message, else ``""``."""
+    msg, _ = _unwrap_raw_telegram_message(raw_update)
+    if msg is None:
+        return ""
+    return _id_str(_get_field(_get_field(msg, "chat"), "id"))
+
+
+def extract_reply_to_message_id(raw_update: Any) -> str:
+    """Return the replied-to Telegram message_id string from a raw update/message, else ``""``."""
+    msg, _ = _unwrap_raw_telegram_message(raw_update)
+    if msg is None:
+        return ""
+    reply_msg = _get_field(msg, "reply_to_message")
+    return _id_str(_get_field(reply_msg, "message_id")) if reply_msg is not None else ""
+
+
+def build_channel_event(
+    ca_module: ModuleType,
+    raw_update: Any,
+    *,
+    inbound: bool = True,
+    ask_message_id: str = "",
+    request_id: str = "",
+    edited_override: bool = False,
+) -> Any:
+    """Build ``channel_approval.ChannelEvent`` strictly from a RAW Telegram update or message.
+
+    ``inbound=True`` must only be used for genuine inbound updates received from Telegram,
+    never for text Hermes itself produced.
+    """
+    msg, from_edited_envelope = _unwrap_raw_telegram_message(raw_update)
+    if msg is None:
+        return ca_module.ChannelEvent(
+            channel="telegram",
+            chat_id="",
+            chat_type="",
+            sender_id="",
+            message_id="",
+            text="",
+            sent_at="",
+            inbound=False,
+        )
+
+    from_obj = _get_field(msg, "from", "from_user")
+    chat_obj = _get_field(msg, "chat")
+
+    sender_id = _id_str(_get_field(from_obj, "id"))
+    from_is_bot = bool(_get_field(from_obj, "is_bot"))
+    chat_id = _id_str(_get_field(chat_obj, "id"))
+    chat_type = _chat_type_str(_get_field(chat_obj, "type"))
+    message_id = _id_str(_get_field(msg, "message_id"))
+
+    raw_text = _get_field(msg, "text")
+    text = raw_text if isinstance(raw_text, str) else ""
+    sent_at = _date_to_iso_with_tz(_get_field(msg, "date"))
+
+    forwarded = any(
+        _present(_get_field(msg, name))
+        for name in ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date")
+    )
+    via_bot = _present(_get_field(msg, "via_bot")) or from_is_bot
+
+    raw_edit_date = _get_field(msg, "edit_date")
+    edited = bool(edited_override or from_edited_envelope or _present(raw_edit_date))
+
+    reply_msg = _get_field(msg, "reply_to_message")
+    replied_id = _id_str(_get_field(reply_msg, "message_id")) if reply_msg is not None else ""
+    if replied_id:
+        if ask_message_id and replied_id == str(ask_message_id) and request_id:
+            reply_to = str(request_id)
+        else:
+            reply_to = replied_id
+    else:
+        reply_to = ""
+
+    return ca_module.ChannelEvent(
+        channel="telegram",
+        chat_id=chat_id,
+        chat_type=chat_type,
+        sender_id=sender_id,
+        message_id=message_id,
+        text=text,
+        sent_at=sent_at,
+        inbound=bool(inbound),
+        forwarded=forwarded,
+        via_bot=via_bot,
+        edited=edited,
+        reply_to=reply_to,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sinks: Paperclip ([OWNER-APPROVAL v2] {json}) and optional Hub (/api/approvals)
+# ---------------------------------------------------------------------------
+
+
+def format_paperclip_comment(record: Mapping[str, Any]) -> str:
+    """Format the single-line Paperclip comment carrier read by agent-estate PR 162."""
+    return f"{OWNER_APPROVAL_V2_MARKER} {json.dumps(record, ensure_ascii=False, separators=(',', ':'))}"
+
+
+def _default_http_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            payload = resp.read()
+    except urllib.error.HTTPError as exc:
+        raise OSError(f"http-{exc.code}") from exc
+    if not (200 <= int(status) < 300):
+        raise OSError(f"http-{status}")
+    return int(status), payload
+
+
+def _auth_headers(token_env: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    env_name = (token_env or "").strip()
+    if env_name:
+        token = os.environ.get(env_name, "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _paperclip_comment_url(endpoint: str, issue_id: str) -> str:
+    base = endpoint.rstrip("/")
+    quoted = urllib.parse.quote(issue_id.strip(), safe="")
+    if base.endswith("/api"):
+        return f"{base}/issues/{quoted}/comments"
+    return f"{base}/api/issues/{quoted}/comments"
+
+
+def _hub_approvals_url(endpoint: str) -> str:
+    base = endpoint.rstrip("/")
+    if base.endswith("/api/approvals"):
+        return base
+    if base.endswith("/api"):
+        return f"{base}/approvals"
+    return f"{base}/api/approvals"
+
+
+def _build_sinks(
+    config: OwnerIntakeConfig,
+    pending: PendingOwnerRequest,
+    *,
+    http_post: Optional[HttpPostFn] = None,
+    paperclip_sink: Optional[SinkFn] = None,
+    hub_sink: Optional[SinkFn] = None,
+) -> dict[str, SinkFn]:
+    post = http_post or _default_http_post
+    sinks: dict[str, SinkFn] = {}
+
+    if paperclip_sink is not None:
+        sinks["paperclip"] = paperclip_sink
+    else:
+        if not config.paperclip_endpoint:
+            logger.warning("Owner approval intake refused: Paperclip endpoint not configured (code=paperclip-sink-unconfigured)")
+            raise IntakeUnavailable("paperclip-sink-unconfigured")
+        if not (pending.issue_id or "").strip():
+            logger.warning("Owner approval intake refused: pending request missing issue_id (code=missing-issue-id)")
+            raise IntakeUnavailable("missing-issue-id")
+        pc_url = _paperclip_comment_url(config.paperclip_endpoint, pending.issue_id)
+
+        def _send_paperclip(rec: dict[str, Any]) -> None:
+            payload = json.dumps(
+                {"body": format_paperclip_comment(rec)},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            post(pc_url, _auth_headers(config.paperclip_token_env), payload, config.http_timeout_s)
+
+        sinks["paperclip"] = _send_paperclip
+
+    if hub_sink is not None:
+        sinks["hub"] = hub_sink
+    elif config.hub_endpoint:
+        hub_url = _hub_approvals_url(config.hub_endpoint)
+
+        def _send_hub(rec: dict[str, Any]) -> None:
+            payload = json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            post(hub_url, _auth_headers(config.hub_token_env), payload, config.http_timeout_s)
+
+        sinks["hub"] = _send_hub
+
+    return sinks
+
+
+# ---------------------------------------------------------------------------
+# Re-ask formatting (never echoes the owner's words)
+# ---------------------------------------------------------------------------
+
+
+def _ask_again_text(pending: PendingOwnerRequest, code: str) -> str:
+    if code in ("hard-line-needs-typed-words", "hard-line-needs-explicit-words"):
+        return (
+            f"Approval not recorded ({code}). This is a hard-line action and needs explicit typed words "
+            f"naming the action in this private chat: {pending.question}"
+        )
+    if code == "estop-josh-only":
+        return "Emergency stop and agent resume controls cannot be approved by relay."
+    return (
+        f"Approval not recorded ({code}). Please send a fresh reply in this private chat to confirm: "
+        f"{pending.question}"
+    )
+
+
+def _should_reply_in_chat(
+    ev: Any,
+    pending: PendingOwnerRequest,
+    allowlist: Mapping[str, set[str]],
+    code: str,
+) -> bool:
+    """Only ask again in-chat when the message came from the allowlisted owner in the pending private chat."""
+    if code in _SILENT_DECLINE_CODES:
+        return False
+    allowed = allowlist.get("telegram", set())
+    return (
+        ev.chat_type == "private"
+        and ev.chat_id == pending.chat_id
+        and ev.sender_id in allowed
+        and ev.sender_id == ev.chat_id
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main intake entry point
+# ---------------------------------------------------------------------------
+
+
+def handle_telegram_update(
+    raw_update: Any,
+    pending: PendingOwnerRequest,
+    *,
+    config: OwnerIntakeConfig,
+    inbound: bool = True,
+    edited_override: bool = False,
+    http_post: Optional[HttpPostFn] = None,
+    paperclip_sink: Optional[SinkFn] = None,
+    hub_sink: Optional[SinkFn] = None,
+    now: Optional[dt.datetime] = None,
+) -> IntakeOutcome:
+    """Process one RAW Telegram update against a pending owner request via ``channel_approval.take_approval``."""
+    if not config.enabled:
+        return IntakeOutcome(status="disabled", code="flag-off")
+
+    try:
+        ca = load_channel_approval(config.ai_rules_path)
+    except IntakeUnavailable as exc:
+        return IntakeOutcome(status="unavailable", code=exc.code)
+
+    if config.taken_by not in _VALID_TAKEN_BY:
+        logger.warning("Owner approval intake refused: invalid taken_by config (code=invalid-taken-by)")
+        return IntakeOutcome(status="unavailable", code="invalid-taken-by")
+
+    if not config.record_store_path:
+        logger.warning("Owner approval intake refused: record store path not configured (code=record-store-unconfigured)")
+        return IntakeOutcome(status="unavailable", code="record-store-unconfigured")
+
+    try:
+        signer = load_signing_key(config.signing_key_path)
+        sinks = _build_sinks(
+            config,
+            pending,
+            http_post=http_post,
+            paperclip_sink=paperclip_sink,
+            hub_sink=hub_sink,
+        )
+    except IntakeUnavailable as exc:
+        return IntakeOutcome(status="unavailable", code=exc.code)
+
+    allowlist = ca.load_allowlist(config.allowlist_path)
+    store = ca.RecordStore(config.record_store_path)
+
+    ev = build_channel_event(
+        ca,
+        raw_update,
+        inbound=inbound,
+        ask_message_id=pending.ask_message_id,
+        request_id=pending.request_id,
+        edited_override=edited_override,
+    )
+    ca_pending = ca.Pending(
+        request_id=pending.request_id,
+        channel=pending.channel,
+        chat_id=pending.chat_id,
+        asked_at=pending.asked_at,
+        target=pending.target,
+        step=pending.step,
+        question=pending.question,
+        asked_by=pending.asked_by,
+        hard_line=pending.hard_line,
+    )
+
+    try:
+        record = ca.take_approval(
+            ev,
+            ca_pending,
+            taken_by=config.taken_by,
+            allowlist=allowlist,
+            signer=signer,
+            store=store,
+            sinks=sinks,
+            key_id=config.key_id,
+            bot_ids=frozenset(config.bot_ids),
+            now=now,
+        )
+    except ca.Declined as exc:
+        # Log ONLY the refusal code — never the owner's words.
+        logger.info("Owner approval intake declined (code=%s)", exc.code)
+        reply_text = (
+            _ask_again_text(pending, exc.code)
+            if _should_reply_in_chat(ev, pending, allowlist, exc.code)
+            else None
+        )
+        return IntakeOutcome(status="declined", code=exc.code, record=None, reply_text=reply_text)
+    except ca.DeliveryFailed as exc:
+        logger.warning(
+            "Owner approval record %s delivery failed (sinks=%s)",
+            exc.record.get("id", ""),
+            ",".join(sorted(exc.failed)),
+        )
+        return IntakeOutcome(
+            status="delivery_failed",
+            code="delivery-failed",
+            record=exc.record,
+            failed_sinks=dict(exc.failed),
+            reply_text=(
+                f"Approval signed ({exc.record.get('id', '')}), but delivery failed for: "
+                f"{', '.join(sorted(exc.failed))}."
+            ),
+        )
+
+    rec_id = record.get("id", "")
+    logger.info("Owner approval recorded (record_id=%s, taken_by=%s)", rec_id, config.taken_by)
+    return IntakeOutcome(
+        status="accepted",
+        code="ok",
+        record=record,
+        reply_text=f"Approval recorded ({rec_id}) for {pending.target} / {pending.step}.",
+    )

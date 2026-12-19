@@ -246,7 +246,9 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         def _staging(wa):
             acts = ", ".join(op["action"] for op in operations)
             gist = f"batch({len(operations)} ops: {acts}) on {', '.join(sorted(set(names)))}"
-            return {"action": "batch", "operations": operations}, gist
+            return {"action": "batch", "operations": operations,
+                    "manifest": wa.batch_manifest(operations, default_name),
+                    **({"name": default_name} if default_name else {})}, gist
         staged = _smt._run_write_gate(_staging)
         if staged is not None:
             return staged

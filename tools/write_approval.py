@@ -12,6 +12,7 @@ interactive CLI only) or **stages** the write under
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -286,6 +287,22 @@ def _find_skill_path(name: str) -> Optional[Path]:
     return found["path"] if found else None
 
 
+def _op_label(op: dict[str, Any]) -> str:
+    """The file inside the skill an op really writes or removes (mirrors the apply path):
+    create/edit/delete and a full-rewrite ``patch`` (``content``, no old/new string) hit SKILL.md;
+    patch/write_file/remove_file hit ``normpath(file_path)`` (SKILL.md if none)."""
+    action = op.get("action", "")
+    if action in {"create", "edit", "delete"} or (action == "patch" and _is_full_rewrite(op)):
+        return "SKILL.md"
+    fp = (op.get("file_path") or "").strip()
+    return os.path.normpath(fp).replace(os.sep, "/") if fp else "SKILL.md"
+
+
+def _is_full_rewrite(op: dict[str, Any]) -> bool:
+    """``patch`` with ``content`` is the legacy full rewrite of SKILL.md (see ``_act_patch``)."""
+    return op.get("action") == "patch" and bool(op.get("content"))
+
+
 def _staged_base(name: str, target_label: str, staged: Optional[dict[str, dict[str, str]]]) -> str:
     """What an op diffs against: the content earlier ops of the same batch left in this file,
     else the on-disk copy (empty for a file that does not exist yet)."""
@@ -321,11 +338,13 @@ def skill_pending_diff(
         return {"remove_file": f"remove file: {payload.get('file_path')} from skill '{name}'",
                 "delete": f"delete skill '{name}'"}.get(action, f"({action} on '{name}')")
 
-    # patch/write_file target a file inside the skill; edit always targets SKILL.md.
-    target_label = "SKILL.md" if action == "edit" else (payload.get("file_path") or "SKILL.md")
+    # patch/write_file target a file inside the skill; edit and full-rewrite patch hit SKILL.md.
+    target_label = _op_label(payload)
     current = _staged_base(name, target_label, staged)
 
-    if action == "patch":
+    if _is_full_rewrite(payload):
+        new = payload.get("content") or ""
+    elif action == "patch":
         old_s, new_s = payload.get("old_string") or "", payload.get("new_string") or ""
         if not current:
             new = f"(patch {old_s!r} → {new_s!r})"
@@ -373,9 +392,9 @@ def _fold_staged(staged: dict[str, dict[str, str]], action: str, name: str,
     if action == "delete":
         staged.pop(name, None)
         return
-    label = "SKILL.md" if action == "edit" else (op.get("file_path") or "SKILL.md")
+    label = _op_label({**op, "action": action})
     files = staged.setdefault(name, {})
-    if action in {"create", "edit"}:
+    if action in {"create", "edit"} or _is_full_rewrite({**op, "action": action}):
         files["SKILL.md"] = op.get("content") or ""
     elif action == "write_file":
         files[label] = op.get("file_content") or ""
@@ -392,12 +411,91 @@ def _fold_staged(staged: dict[str, dict[str, str]], action: str, name: str,
         files.pop(label, None)
 
 
+_ABSENT = "<absent>"
+_REMOVED = "<removed>"
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _resolve_ops(operations: list, default_name: Optional[str] = None) -> list[dict[str, Any]]:
+    """Ops as the apply step sees them: ``name`` resolved (op name, else the staged default) and
+    ``file_path`` normalised, so two spellings of one file are the same manifest key."""
+    out = []
+    for op in operations or []:
+        if not isinstance(op, dict):
+            continue
+        r = {**op, "name": op.get("name") or default_name or ""}
+        if r.get("file_path"):
+            r["file_path"] = _op_label({"action": "write_file", "file_path": r["file_path"]})
+        out.append(r)
+    return out
+
+
+def batch_manifest(operations: list, default_name: Optional[str] = None) -> dict[str, Any]:
+    """Review manifest for a skill batch: ``files`` (path -> sha256 of the content the batch leaves
+    there, or a removed marker), ``bases`` (path -> sha256 of the current on-disk bytes, or an
+    absent marker), ``ops`` (sha256 of the canonical operations) and one ``digest`` over all of it.
+    Keyed by resolved skill name + normalised path, the file the apply step really writes."""
+    ops_raw = [op for op in (operations or []) if isinstance(op, dict)]
+    ops = _resolve_ops(ops_raw, default_name)
+    staged: dict[str, dict[str, str]] = {}
+    touched: list[str] = []
+    bases: dict[str, str] = {}
+    for op in ops:
+        name, action = op["name"], op.get("action", "")
+        label = _op_label(op)
+        key = f"{name}/{label}"
+        if key not in bases:
+            touched.append(key)
+            skill_dir = _find_skill_path(name)
+            p = skill_dir / label if skill_dir else None
+            bases[key] = _sha(p.read_bytes()) if p is not None and p.is_file() else _ABSENT
+        _fold_staged(staged, action, name, op)
+    files = {}
+    for k in touched:
+        name, label = k.split("/", 1)
+        content = staged.get(name, {}).get(label)
+        files[k] = _REMOVED if content is None else _sha(content.encode("utf-8"))
+    ops_sha = _sha(json.dumps(ops_raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    digest = _sha(json.dumps({"files": files, "bases": bases, "ops": ops_sha}, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8"))
+    return {"files": files, "bases": bases, "ops": ops_sha, "digest": digest}
+
+
+def verify_batch_manifest(payload: dict[str, Any]) -> Optional[str]:
+    """None when the batch still matches what was staged; else the reason to refuse the WHOLE
+    batch (first offending file named). Legacy payloads with no manifest are refused."""
+    m = payload.get("manifest")
+    if not isinstance(m, dict) or not all(k in m for k in ("files", "bases", "ops", "digest")):
+        return "batch has no review manifest (staged before manifests existed) - re-stage it"
+    cur = batch_manifest(payload.get("operations") or [], payload.get("name") or None)
+    for path in cur["files"]:
+        if path not in m["files"]:
+            return f"{path}: in the payload but missing from the reviewed manifest"
+    for path in m["files"]:
+        if path not in cur["files"]:
+            return f"{path}: in the reviewed manifest but missing from the payload"
+    for path, sha in cur["files"].items():
+        if m["files"][path] != sha:
+            return f"{path}: proposed content differs from what was reviewed"
+    for path, sha in cur["bases"].items():
+        if m["bases"].get(path) != sha:
+            return f"{path}: on-disk content changed since the batch was staged"
+    if cur["ops"] != m["ops"]:
+        return "operations differ from what was reviewed"
+    if cur["digest"] != m["digest"]:
+        return "batch digest does not match the reviewed manifest"
+    return None
+
+
 def _batch_pending_diff(payload: dict[str, Any]) -> str:
     """Per-op diffs for a staged ``batch`` payload (skill_manage operations[]). Ops apply in
     order, so each op reuses the single-op path above with the earlier ops' staged content as
     its base (disk only for files no earlier op touched) — a patch to a skill an earlier op
     created shows a real diff, which is the case this renderer exists for."""
-    ops = [op for op in (payload.get("operations") or []) if isinstance(op, dict)]
+    ops = _resolve_ops(payload.get("operations") or [], payload.get("name") or None)
     total = len(ops)
     staged: dict[str, dict[str, str]] = {}
     parts = []
@@ -410,4 +508,17 @@ def _batch_pending_diff(payload: dict[str, Any]) -> str:
         diff = skill_pending_diff({"payload": {**op, "name": op_name}}, staged)
         parts.append(f"## op {i + 1}/{total}: {gist}\n\n{diff}")
         _fold_staged(staged, op_action, op_name, op)
-    return "\n\n".join(parts) or "(empty batch)"
+    m = payload.get("manifest")
+    cur = batch_manifest(payload.get("operations") or [], payload.get("name") or None)
+    if not isinstance(m, dict) or not m.get("digest"):
+        head = "batch digest: none (legacy pending write - re-stage before approving)"
+    else:
+        head = f"batch digest (recomputed from payload + disk): {cur['digest'][:12]}"
+        reason = verify_batch_manifest(payload)
+        if reason or m["digest"] != cur["digest"]:
+            reason = reason or "digest differs"
+            head += (f"\n!! DIGEST MISMATCH: reviewed {str(m['digest'])[:12]} != current "
+                     f"{cur['digest'][:12]} - approve will be REFUSED ({reason})")
+        else:
+            head = f"batch digest: {cur['digest'][:12]} (recomputed; matches reviewed manifest)"
+    return head + "\n\n" + ("\n\n".join(parts) or "(empty batch)")

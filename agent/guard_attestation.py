@@ -8,22 +8,12 @@ what the Hermes process itself does to make that provable:
   marker is set. Generates a per-process nonce, exports it as ``HERMES_GUARD_INTERACTIVE_ASK`` (inherited by hook
   subprocesses) and records ``{pid, nonce, expires_at}`` in ``<HERMES_HOME>/run/interactive-session.json``. The guard
   accepts it only when ``pid`` is the process that spawned the hook and the nonce matches.
-* ``attest_gateway_process`` -- at gateway start, only when ``approvals.remote_ask`` names an allowed Telegram chat
-  or SMS number. Does the same, and writes ``<HERMES_HOME>/run/ask-allowlist.json`` for the guard. Which session may
-  ask is decided per tool call by the guard from the origin of the inbound message that Hermes itself records
-  (``extra.session_origin`` in the hook payload, see ``agent.shell_hooks``), never from environment or tool args.
+* ``attest_gateway_process`` -- retired. Approvals over Telegram or SMS are no longer supported (josh, 12 and
+  19 Dec 2026): the gateway is never attested, so the guard denies any ask from a messaging origin, and a leftover
+  ``approvals.remote_ask`` block in ``config.yaml`` is ignored with a one-line warning. A stale
+  ``<HERMES_HOME>/run/ask-allowlist.json`` is removed at gateway start.
 
-Both files are guard state: the guard refuses agent writes to them (file tools and shell). Nothing here contains a
-real chat id or phone number; those live only in the user's own ``config.yaml``:
-
-    approvals:
-      mode: manual
-      remote_ask:                      # optional; omit it and only the terminal can be asked
-        telegram_chat_ids: ["<your private chat id>"]
-        sms_numbers: ["<your number, E.164>"]
-        own_emails: ["<your own address>"]   # optional; emails to only these are "routine", any other recipient is high-risk
-
-A missing, malformed, duplicate-key or unknown-key ``remote_ask`` block is treated as "no remote asks" (fail closed).
+The attestation file is guard state: the guard refuses agent writes to it (file tools and shell).
 """
 
 from __future__ import annotations
@@ -51,19 +41,6 @@ ATTESTATION_TTL_S = 12 * 3600
 # Set when nobody is there to answer; any of them keeps the terminal attestation from being written.
 _UNATTENDED_ENV = ("HERMES_GATEWAY_SESSION", "HERMES_CRON_SESSION", "HERMES_SINGLE_QUERY_SESSION",
                    "HERMES_EXEC_ASK", "HERMES_YOLO_MODE", "HERMES_HEADLESS_NO_ASK")
-
-
-@dataclass(frozen=True)
-class RemoteAskConfig:
-    telegram_chat_ids: tuple[str, ...] = ()
-    sms_numbers: tuple[str, ...] = ()
-    # The user's own email addresses (lowercased). Used only to tier email-send asks: all recipients own -> routine.
-    # Empty or unusable means every email ask is high-risk. Never written to the guard's allowlist file.
-    own_emails: tuple[str, ...] = ()
-
-    @property
-    def enabled(self) -> bool:
-        return bool(self.telegram_chat_ids or self.sms_numbers)
 
 
 def run_dir() -> Path:
@@ -95,53 +72,24 @@ def _strict_yaml_load(text: str) -> Any:
     return docs[0]
 
 
-def _id_list(value: Any, *, label: str) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value:
-        raise ValueError(f"{label} must be a non-empty list")
-    out = []
-    for item in value:
-        if not isinstance(item, str) or not item or item != item.strip() or len(item) > 64:
-            raise ValueError(f"{label} entries must be plain strings")
-        if item in out:
-            raise ValueError(f"{label} has a repeated entry")
-        out.append(item)
-    return tuple(out)
-
-
-def _own_emails(value: Any) -> tuple[str, ...]:
-    """Lowercased exact addresses; anything malformed means "none" (every email ask then counts as high-risk)."""
-    try:
-        return tuple(sorted({item.lower() for item in _id_list(value, label="own_emails")
-                             if "@" in item and not any(c in item for c in " <>,;")}))
-    except Exception:
-        return ()
-
-
-def load_remote_ask_config(config_path: Optional[Path] = None) -> Optional[RemoteAskConfig]:
-    """The ``approvals.remote_ask`` block of the user's ``config.yaml``, or None for anything not exactly right."""
+def remote_ask_configured(config_path: Optional[Path] = None) -> bool:
+    """True when the user's ``config.yaml`` still carries an ``approvals.remote_ask`` key (now unsupported and inert)."""
     try:
         if config_path is None:
             from hermes_constants import get_hermes_home
             config_path = get_hermes_home() / "config.yaml"
         text = config_path.read_text(encoding="utf-8-sig")
         if len(text) > 512 * 1024:
-            return None
+            return False
         doc = _strict_yaml_load(text)
         approvals = doc.get("approvals") if isinstance(doc, dict) else None
-        block = approvals.get("remote_ask") if isinstance(approvals, dict) else None
-        if block is None:
-            return None
-        if not isinstance(block, dict) or set(block) - {"telegram_chat_ids", "sms_numbers", "own_emails"}:
-            return None
-        cfg = RemoteAskConfig(
-            telegram_chat_ids=_id_list(block["telegram_chat_ids"], label="telegram_chat_ids") if "telegram_chat_ids" in block else (),
-            sms_numbers=_id_list(block["sms_numbers"], label="sms_numbers") if "sms_numbers" in block else (),
-            own_emails=_own_emails(block.get("own_emails")),
-        )
-        return cfg if cfg.enabled else None
+        return isinstance(approvals, dict) and "remote_ask" in approvals
     except Exception:
-        logger.debug("approvals.remote_ask not usable; remote asks stay off", exc_info=True)
-        return None
+        # Unparseable config: fall back to a plain text check so a leftover key still gets its warning.
+        try:
+            return "remote_ask" in config_path.read_text(encoding="utf-8-sig")
+        except Exception:
+            return False
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -161,17 +109,6 @@ def _atomic_write(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
-
-
-def write_ask_allowlist(cfg: RemoteAskConfig, directory: Optional[Path] = None) -> Path:
-    doc: dict[str, Any] = {"version": 1}
-    if cfg.telegram_chat_ids:
-        doc["telegram"] = {"chat_ids": list(cfg.telegram_chat_ids)}
-    if cfg.sms_numbers:
-        doc["sms"] = {"numbers": list(cfg.sms_numbers)}
-    path = (directory or run_dir()) / ALLOWLIST_FILE
-    _atomic_write(path, json.dumps(doc, indent=2) + "\n")
-    return path
 
 
 def remove_ask_allowlist(directory: Optional[Path] = None) -> None:
@@ -277,16 +214,14 @@ def attest_interactive_cli(*, env: Optional[dict] = None, directory: Optional[Pa
 
 
 def attest_gateway_process(*, config_path: Optional[Path] = None, directory: Optional[Path] = None) -> bool:
-    """Bind the gateway process for remote asks. Writes the allowlist and attestation only when
-    ``approvals.remote_ask`` is valid; otherwise removes a stale allowlist so the guard keeps denying. Never raises."""
+    """Gateway processes are never attested: approvals come only from the local terminal or the gateway chat gate, never
+    from Telegram or SMS. Warns once if a leftover ``approvals.remote_ask`` config is present (it is ignored) and removes
+    a stale allowlist so the guard keeps denying. Always returns False. Never raises."""
     try:
-        cfg = load_remote_ask_config(config_path)
-        if cfg is None:
-            remove_ask_allowlist(directory)
-            return False
-        write_ask_allowlist(cfg, directory)
-        _bind(directory)
-        return True
+        if remote_ask_configured(config_path):
+            logger.warning("approvals.remote_ask is no longer supported and is ignored; remove it from config.yaml "
+                           "(approvals over Telegram or SMS were removed)")
+        remove_ask_allowlist(directory)
     except Exception:
-        logger.debug("gateway attestation not written", exc_info=True)
-        return False
+        logger.debug("gateway attestation cleanup skipped", exc_info=True)
+    return False

@@ -713,10 +713,16 @@ def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
         **{k: payload.get(k) for k in _FLAT_OP_KEYS}, **extra)
 
 
-def apply_skill_pending(payload: dict[str, Any]) -> str:
-    """Replay a staged skill write, bypassing the gate (the /skills approve handler)."""
+def apply_skill_pending(payload: dict[str, Any], confirm_digest: Optional[str] = None) -> str:
+    """Replay a staged skill write, bypassing the gate (the /skills approve handler).
+
+    For a batch, ``confirm_digest`` (the prefix ``/skills diff`` shows, >= 12 hex chars), when given,
+    must match the digest recomputed at apply time or nothing is written."""
     if payload.get("action") == "batch":
         from tools import write_approval as wa
+        if confirm_digest is not None:
+            if refusal := wa.check_batch_digest(payload, confirm_digest):
+                return tool_error(f"batch refused, nothing written: {refusal}", success=False)
         default = payload.get("name") or None
         # Early check (cheap, refuses before taking any lock) ...
         refusal = wa.verify_batch_manifest(payload)
@@ -728,7 +734,8 @@ def apply_skill_pending(payload: dict[str, Any]) -> str:
             # ... and the binding one: re-verify while holding every target's lock, then apply
             # under that same (re-entrant) hold, so nothing can land between check and write.
             with _skill_mutation_locks(names):
-                refusal = wa.verify_batch_manifest(payload)
+                refusal = (wa.check_batch_digest(payload, confirm_digest) if confirm_digest is not None
+                           else None) or wa.verify_batch_manifest(payload)
                 if refusal:
                     return tool_error(f"batch refused, nothing written: {refusal}", success=False)
                 return _apply_gate_bypassed(payload)

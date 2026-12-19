@@ -83,6 +83,26 @@ def _op_shape_error(action: str, args: dict):
     return None
 
 
+class _BadStagedPath(ValueError):
+    """An op's file_path is absolute or traverses; raised from the staging callback."""
+
+
+def _op_file_path_error(op: dict):
+    """Error text for an absolute or traversing ``file_path`` at STAGING, before any hashing or diff:
+    the manifest and clobber guard normalise paths (``lstrip('/')``), which would otherwise
+    present ``/etc/x`` to the reviewer as a relative file."""
+    from tools.skill_manager_tool import _validate_file_path
+    fp = op.get("file_path")
+    if not fp:
+        return None
+    if not isinstance(fp, str):
+        return "file_path must be a string."
+    if fp.startswith(("/", "\\")) or posixpath.isabs(fp) or Path(fp).is_absolute() \
+            or (len(fp) > 1 and fp[1] == ":") or ".." in fp.replace("\\", "/").split("/"):
+        return f"file_path must be relative to the skill dir with no '..': '{fp}'"
+    return _validate_file_path(fp)
+
+
 def _validate_batch_ops(operations, default_name, tool_error):
     """Shape checks with no side effects. Returns (names, None) or (None, error_json)."""
     from tools.skill_manager_guards import _background_review_preflight
@@ -244,12 +264,18 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
     if not _smt._skill_gate_bypass.get():
         # Approval gate for the WHOLE batch as one pending write.
         def _staging(wa):
+            for i, op in enumerate(operations):  # before any hashing or diff
+                if (path_err := _op_file_path_error(op)) is not None:
+                    raise _BadStagedPath(f"operations[{i}] ({op['action']} on '{names[i]}'): {path_err}")
             acts = ", ".join(op["action"] for op in operations)
             gist = f"batch({len(operations)} ops: {acts}) on {', '.join(sorted(set(names)))}"
             return {"action": "batch", "operations": operations,
                     "manifest": wa.batch_manifest(operations, default_name),
                     **({"name": default_name} if default_name else {})}, gist
-        staged = _smt._run_write_gate(_staging)
+        try:
+            staged = _smt._run_write_gate(_staging)
+        except _BadStagedPath as exc:
+            return tool_error(str(exc), success=False)
         if staged is not None:
             return staged
     # Every target's lock is held from the snapshot through commit or rollback; the per-op

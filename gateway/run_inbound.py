@@ -1175,16 +1175,70 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
             logger.debug("Skill command check failed (non-fatal): %s", e)
         return None
 
+    async def _hm_owner_approval_reply(
+        self, event: MessageEvent, source: SessionSource
+    ) -> Optional[str]:
+        """Take a Telegram private-chat reply to a pending owner approval request on the shared
+        signed ai-rules record. Inert unless ``approvals.owner_intake.enabled`` is explicitly True."""
+        if getattr(event, "internal", False):
+            return None
+        if getattr(source, "platform", None) != Platform.TELEGRAM:
+            return None
+        if event.get_command():
+            return None
+        from agent import owner_approval_intake as _oai
+        intake_cfg = getattr(self, "_owner_approval_config", None)
+        if intake_cfg is None:
+            intake_cfg = _oai.load_intake_config()
+        if not intake_cfg.enabled:
+            return None
+        pending_store = getattr(self, "_owner_approval_pending_store", None) or _oai.get_default_pending_store()
+        raw_message = getattr(event, "raw_message", None)
+        if raw_message is None:
+            if pending_store.get_for_chat("telegram", str(getattr(source, "chat_id", "") or "")) is not None:
+                _oai.logger.warning("Owner approval intake refused: missing raw Telegram update (code=missing-raw-update)")
+            return None
+        raw_chat_id = _oai.extract_chat_id(raw_message) or str(getattr(source, "chat_id", "") or "")
+        reply_to_msg_id = _oai.extract_reply_to_message_id(raw_message)
+        pending = pending_store.get_for_chat(
+            "telegram",
+            raw_chat_id,
+            reply_to_message_id=reply_to_msg_id,
+        )
+        if pending is None:
+            return None
+        http_post = getattr(self, "_owner_approval_http_post", None)
+        now_fn = getattr(self, "_owner_approval_now", None)
+        now_val = now_fn() if callable(now_fn) else None
+        outcome = await asyncio.to_thread(
+            _oai.handle_telegram_update,
+            raw_message,
+            pending,
+            config=intake_cfg,
+            inbound=True,
+            edited_override=bool(getattr(event, "edit_revision", None)),
+            http_post=http_post,
+            now=now_val,
+        )
+        if outcome.status == "accepted":
+            pending_store.clear(pending.request_id)
+            return outcome.reply_text
+        if outcome.status in ("declined", "delivery_failed"):
+            return outcome.reply_text
+        return None
+
     async def _hm_pending_reply_intercepts(
         self, event: MessageEvent, source: SessionSource, _quick_key: str
     ) -> Optional[str]:
-        """Replies owned by in-flight work: pending /update prompt, clarify, slash-confirm.
+        """Replies owned by in-flight work: pending owner approval, /update prompt, clarify, slash-confirm.
         Only events that may control the gateway (``allow_gateway_control``) can answer them, never
         an admitted turn: it was offered here before its commit, or a slash command queued it."""
         from gateway.session_ingress import executing_admission
         if not event.allow_gateway_control or getattr(event, "_fifo_only", False) or executing_admission.get():
             return None
-        _reply = self._hm_update_prompt_reply(event, _quick_key)
+        _reply = await self._hm_owner_approval_reply(event, source)
+        if _reply is None:
+            _reply = self._hm_update_prompt_reply(event, _quick_key)
         if _reply is None:
             _reply = await self._hm_clarify_reply(event, source, _quick_key)
         if _reply is None:

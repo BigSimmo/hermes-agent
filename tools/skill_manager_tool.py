@@ -717,9 +717,25 @@ def apply_skill_pending(payload: dict[str, Any]) -> str:
     """Replay a staged skill write, bypassing the gate (the /skills approve handler)."""
     if payload.get("action") == "batch":
         from tools import write_approval as wa
+        default = payload.get("name") or None
+        # Early check (cheap, refuses before taking any lock) ...
         refusal = wa.verify_batch_manifest(payload)
         if refusal:
             return tool_error(f"batch refused, nothing written: {refusal}", success=False)
+        names = [(op.get("name") or default) for op in payload.get("operations") or []
+                 if isinstance(op, dict)]
+        if names and all(names):
+            # ... and the binding one: re-verify while holding every target's lock, then apply
+            # under that same (re-entrant) hold, so nothing can land between check and write.
+            with _skill_mutation_locks(names):
+                refusal = wa.verify_batch_manifest(payload)
+                if refusal:
+                    return tool_error(f"batch refused, nothing written: {refusal}", success=False)
+                return _apply_gate_bypassed(payload)
+    return _apply_gate_bypassed(payload)
+
+
+def _apply_gate_bypassed(payload: dict[str, Any]) -> str:
     token = _skill_gate_bypass.set(True)
     try:
         return _skill_manage_from(payload)

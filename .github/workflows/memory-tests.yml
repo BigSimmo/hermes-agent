@@ -1,0 +1,64 @@
+name: Offline memory tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  memory-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+        with:
+          version: "0.12.13"
+          enable-cache: false
+
+      - name: Install locked test dependencies
+        run: uv sync --locked --python 3.14 --group dev
+
+      - name: Run offline memory tests
+        run: >-
+          HERMES_PYTHON="$PWD/.venv/bin/python" bash scripts/run_tests.sh
+          tests/agent/test_memory_patient_filter.py
+          tests/agent/test_memory_provider_caller_profile.py
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check out the pinned contract dependency
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BigSimmo/ai-rules
+          ref: d6ab9ec8dd5ad34dd41e4e5fe68e2d1f9de28ac2
+          path: .ci-rules
+          persist-credentials: false
+
+      - name: Run the cross-repository contract and reject skips
+        env:
+          AI_RULES_GUARD_DIR: ${{ github.workspace }}/.ci-rules
+          HERMES_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          # The adapter uses python3 from PATH. Keep its parser separate from the test environment.
+          uv run --no-project --python 3.14 --with PyYAML==6.0.3 \
+            bash scripts/run_tests.sh tests/agent/test_guard_cross_repo.py \
+            --junitxml="$RUNNER_TEMP/contract.xml"
+          "$HERMES_PYTHON" - "$RUNNER_TEMP/contract.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          report = ET.parse(sys.argv[1])
+          if not report.findall(".//testcase") or report.findall(".//skipped"):
+              sys.exit("The cross-repository contract must run without skips.")
+          PY

@@ -214,6 +214,11 @@ _pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
 # Keep this an explicit allowlist (no HERMES_TEST_* glob) so the "no
 # credential can leak" property stays auditable at a glance.
 TEST_ENV=()
+# The cross-repository contract opts into a local checkout. Keep its path
+# out of general test runs, which must not execute a caller-supplied adapter.
+if [ "${1:-}" = tests/agent/test_guard_cross_repo.py ] && [ -n "${AI_RULES_GUARD_DIR:-}" ]; then
+  TEST_ENV+=("AI_RULES_GUARD_DIR=$AI_RULES_GUARD_DIR")
+fi
 for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_PATHS \
   HERMES_TEST_FILE_TIMEOUT HERMES_TEST_FILE_RETRIES HERMES_TEST_SLICE HERMES_TEST_FORKSERVER \
   SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \

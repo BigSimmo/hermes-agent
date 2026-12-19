@@ -136,17 +136,21 @@ class PendingRequestStore:
         self._lock = threading.RLock()
         self._requests: dict[str, PendingOwnerRequest] = {}
         self._registered: dict[str, dt.datetime] = {}
+        self._ttls: dict[str, dt.timedelta] = {}
         self._clock = clock or _utcnow
         self._ttl = ttl
 
-    def register(self, request: PendingOwnerRequest) -> None:
+    def register(self, request: PendingOwnerRequest, *, ttl: Optional[dt.timedelta] = None) -> None:
+        """Register a request. ``ttl`` shortens its expiry; it never extends past the store's cap."""
         with self._lock:
             self._requests[request.request_id] = request
             self._registered[request.request_id] = self._clock()
+            self._ttls[request.request_id] = min(ttl, self._ttl) if ttl is not None else self._ttl
 
     def clear(self, request_id: str) -> Optional[PendingOwnerRequest]:
         with self._lock:
             self._registered.pop(request_id, None)
+            self._ttls.pop(request_id, None)
             return self._requests.pop(request_id, None)
 
     def set_ask_message_id(self, request_id: str, ask_message_id: str) -> bool:
@@ -158,9 +162,10 @@ class PendingRequestStore:
             return True
 
     def _prune_locked(self) -> None:
-        cutoff = self._clock() - self._ttl
-        for rid in [r for r, t in self._registered.items() if t <= cutoff]:
+        now = self._clock()
+        for rid in [r for r, t in self._registered.items() if t + self._ttls.get(r, self._ttl) <= now]:
             self._registered.pop(rid, None)
+            self._ttls.pop(rid, None)
             self._requests.pop(rid, None)
 
     def select_for_chat(
@@ -243,17 +248,22 @@ def register_from_approval_prompt(
     risk: str = "low",
     issue_id: str = "",
     asked_by: str = "",
+    ask_message_id: str = "",
+    ttl_s: Optional[float] = None,
     store: Optional[PendingRequestStore] = None,
     now: Optional[dt.datetime] = None,
 ) -> Optional[str]:
     """Register a pending owner request when Hermes asks for approval in a Telegram private chat.
 
     The single hook for the approval prompt send path (see ``gateway/run_turn_runner.py``
-    ``_render_approval_sync``). No-op unless the flag is on, the platform is Telegram and the chat is
-    a private one. Returns the new ``request_id`` or ``None``. Never raises.
+    ``_render_approval_sync``); call it only after the prompt send is confirmed. No-op unless the flag
+    is on, the platform is Telegram, the chat is a private one and ``issue_id`` is set. ``ttl_s`` caps
+    the expiry (never beyond 24 h). Returns the new ``request_id`` or ``None``. Never raises.
     """
     try:
         if not config.enabled or str(platform).lower() != "telegram":
+            return None
+        if not str(issue_id or "").strip():
             return None
         if str(chat_type).lower() not in ("dm", "private") or not str(chat_id or "").strip():
             return None
@@ -268,8 +278,10 @@ def register_from_approval_prompt(
             asked_by=asked_by or config.taken_by or "hermes-local",
             issue_id=str(issue_id or ""),
             hard_line="hard-line" if str(risk) == "hard_line" else None,
+            ask_message_id=str(ask_message_id or ""),
         )
-        (store or _DEFAULT_PENDING_STORE).register(request)
+        ttl = dt.timedelta(seconds=ttl_s) if ttl_s is not None and ttl_s > 0 else None
+        (store or _DEFAULT_PENDING_STORE).register(request, ttl=ttl)
         return request.request_id
     except Exception as exc:
         logger.warning("Owner approval pending registration failed (err=%s)", type(exc).__name__)
@@ -289,6 +301,21 @@ def looks_like_yes_no(text: Any) -> bool:
         return False
     t = text.strip()
     return bool(t) and len(t) <= 400 and bool(_YES_NO_RE.match(t))
+
+
+_BARE_YES_NO_WORDS = frozenset({
+    "yes", "y", "yeah", "yep", "yup", "ok", "okay", "sure", "approve", "approved", "confirm", "confirmed",
+    "no", "n", "nope", "nah", "deny", "denied", "reject", "cancel", "stop", "please", "go", "ahead",
+})
+
+
+def is_bare_yes_no(text: Any) -> bool:
+    """A short exact yes/no reply: one or two words, all from a small yes/no vocabulary. Only these
+    are declined as ambiguous when several requests are pending; longer text goes to the agent."""
+    if not isinstance(text, str):
+        return False
+    words = re.findall(r"[a-z']+", text.lower())
+    return 1 <= len(words) <= 2 and len(text.strip()) <= 40 and all(w in _BARE_YES_NO_WORDS for w in words)
 
 
 # ---------------------------------------------------------------------------
@@ -907,6 +934,8 @@ def handle_chat_update(
         if not replies_to_pending and not looks_like_yes_no(text):
             return None
         if sel.ambiguous:
+            if not is_bare_yes_no(text):
+                return None
             logger.info("Owner approval intake declined (code=ambiguous-pending)")
             return IntakeOutcome(
                 status="declined",

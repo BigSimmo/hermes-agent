@@ -96,6 +96,7 @@ jobs:
           repository: BigSimmo/ai-rules
           ref: main
           path: ai-rules
+          persist-credentials: false
           token: ${{ secrets.AI_RULES_READ_TOKEN || github.token }}
 
       - name: Restore per-file duration cache

@@ -8,7 +8,7 @@ import logging
 import posixpath
 import shutil
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 logger = logging.getLogger("tools.skill_manager_tool")
 
@@ -83,6 +83,22 @@ def _op_shape_error(action: str, args: dict):
     return None
 
 
+def _batch_path_error(file_path):
+    """Why a batch op's file_path is refused at staging (absolute or '..'), else None."""
+    from tools.skill_manager_tool import _validate_file_path
+    if not isinstance(file_path, str):
+        return "file_path must be a string."
+    if (file_path.startswith(("/", "\\")) or PurePosixPath(file_path).is_absolute()
+            or PureWindowsPath(file_path).is_absolute() or PureWindowsPath(file_path).drive):
+        return "Absolute file_path is not allowed in a batch."
+    if ".." in PureWindowsPath(file_path).parts or ".." in PurePosixPath(file_path).parts:
+        return "Path traversal ('..') is not allowed."
+    # Only the escape class is a staging error; an unknown subdir etc. still fails (and rolls
+    # back) at apply time exactly as before.
+    err = _validate_file_path(file_path)
+    return err if err and err.startswith("Path traversal") else None
+
+
 def _validate_batch_ops(operations, default_name, tool_error):
     """Shape checks with no side effects. Returns (names, None) or (None, error_json)."""
     from tools.skill_manager_guards import _background_review_preflight
@@ -100,6 +116,9 @@ def _validate_batch_ops(operations, default_name, tool_error):
         nm = op.get("name") or default_name
         if not nm:
             return fail(i, " needs a 'name' (the skill it targets).")
+        # A bad file_path is refused before anything is hashed, diffed or staged.
+        if op.get("file_path") and (path_err := _batch_path_error(op["file_path"])) is not None:
+            return fail(i, f" ({act} on '{nm}'): {path_err}")
         # Reject a misfiled op here, before any sibling is applied: a runtime failure on
         # op[1] would first apply op[0] and then roll the whole batch back.
         if (shape_err := _op_shape_error(act, op)) is not None:

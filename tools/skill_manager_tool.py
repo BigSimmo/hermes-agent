@@ -713,13 +713,18 @@ def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
         **{k: payload.get(k) for k in _FLAT_OP_KEYS}, **extra)
 
 
-def apply_skill_pending(payload: dict[str, Any]) -> str:
-    """Replay a staged skill write, bypassing the gate (the /skills approve handler)."""
+def apply_skill_pending(payload: dict[str, Any], reviewed_digest: Optional[str] = None) -> str:
+    """Replay a staged skill write, bypassing the gate (the /skills approve handler).
+
+    For a batch, ``reviewed_digest`` (the prefix ``/skills diff`` showed, >= 12 hex chars) must
+    match the digest recomputed here from payload + disk; the /skills approve handler always
+    passes it. ``None`` skips only that comparison (the manifest check still runs)."""
     if payload.get("action") == "batch":
         from tools import write_approval as wa
         default = payload.get("name") or None
         # Early check (cheap, refuses before taking any lock) ...
-        refusal = wa.verify_batch_manifest(payload)
+        refusal = (wa.verify_reviewed_digest(payload, reviewed_digest) if reviewed_digest is not None
+                   else None) or wa.verify_batch_manifest(payload)
         if refusal:
             return tool_error(f"batch refused, nothing written: {refusal}", success=False)
         names = [(op.get("name") or default) for op in payload.get("operations") or []
@@ -728,7 +733,8 @@ def apply_skill_pending(payload: dict[str, Any]) -> str:
             # ... and the binding one: re-verify while holding every target's lock, then apply
             # under that same (re-entrant) hold, so nothing can land between check and write.
             with _skill_mutation_locks(names):
-                refusal = wa.verify_batch_manifest(payload)
+                refusal = (wa.verify_reviewed_digest(payload, reviewed_digest)
+                           if reviewed_digest is not None else None) or wa.verify_batch_manifest(payload)
                 if refusal:
                     return tool_error(f"batch refused, nothing written: {refusal}", success=False)
                 return _apply_gate_bypassed(payload)

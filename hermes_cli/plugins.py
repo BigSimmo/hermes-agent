@@ -1181,14 +1181,9 @@ def _resolve_block_from_details(
         with suppress(Exception):
             approval_tokens = set_current_observability_context(
                 turn_id=turn_id, tool_call_id=tool_call_id, session_id=session_id)
-        # The call's arguments stay available (in this thread only) so approval routing can tier an email send by its
-        # recipients; they are never put in a notification.
-        from agent.approval_routing import bind_ask_args, reset_ask_args
-        ask_args_token = bind_ask_args(tool_name, args)
         try:
             result = request_tool_approval(tool_name, details.message or "", rule_key=details.rule_key or tool_name)
         finally:
-            reset_ask_args(ask_args_token)
             if approval_tokens is not None:
                 with suppress(Exception):
                     reset_current_observability_context(approval_tokens)

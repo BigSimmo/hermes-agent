@@ -656,3 +656,337 @@ async def test_gateway_hook_rejects_internal_and_missing_raw_message(intake_env)
 
     assert _read_store(intake_env.store_path) == []
     assert intake_env.posts == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Review hardening (B4 / J2b): ambiguity, expiry, narrow takeover, fail-closed, wiring
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self, start: dt.datetime = NOW):
+        self.now = start
+
+    def __call__(self) -> dt.datetime:
+        return self.now
+
+
+def test_pending_requests_expire_after_24h_with_injectable_clock():
+    clock = _Clock()
+    store = oai.PendingRequestStore(clock=clock)
+    store.register(_pending())
+    clock.now = NOW + dt.timedelta(hours=23, minutes=59)
+    assert store.get_for_chat("telegram", OWNER_ID) is not None
+    clock.now = NOW + dt.timedelta(hours=24, seconds=1)
+    assert store.get_for_chat("telegram", OWNER_ID) is None
+    assert store.list_pending() == []
+
+
+def test_select_single_pending_bare_yes_is_unchanged():
+    store = oai.PendingRequestStore()
+    store.register(_pending())
+    sel = store.select_for_chat("telegram", OWNER_ID)
+    assert sel.pending is not None and not sel.ambiguous
+
+
+def test_select_multiple_pending_without_matching_reply_is_ambiguous():
+    store = oai.PendingRequestStore()
+    store.register(_pending(request_id="r1", ask_message_id="40"))
+    store.register(_pending(request_id="r2", ask_message_id="41"))
+    assert store.select_for_chat("telegram", OWNER_ID).ambiguous
+    assert store.select_for_chat("telegram", OWNER_ID, reply_to_message_id="99").ambiguous
+    sel = store.select_for_chat("telegram", OWNER_ID, reply_to_message_id="41")
+    assert sel.pending is not None and sel.pending.request_id == "r2" and not sel.ambiguous
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("yes", True), ("Yes, restart it", True), ("no", True), ("nope", True),
+    ("approve", True), ("deny", True),
+    ("what is the weather", False), ("yesterday I went home", False), ("", False),
+    ("please look at the logs", False),
+])
+def test_looks_like_yes_no(text, expected):
+    assert oai.looks_like_yes_no(text) is expected
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_ambiguous_pending_bare_yes_declined_no_record(intake_env):
+    store = oai.PendingRequestStore()
+    store.register(_pending(request_id="r1", ask_message_id="40"))
+    store.register(_pending(request_id="r2", ask_message_id="41"))
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    event, source = _make_gateway_event(_tg_update(text="yes"), text="yes")
+    reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is not None
+    assert _read_store(intake_env.store_path) == []
+    assert intake_env.posts == []
+    out = oai.handle_chat_update(
+        _tg_update(text="yes"), store, config=intake_env.make_config(),
+        http_post=intake_env.http_post, now=NOW,
+    )
+    assert out.status == "declined" and out.code == "ambiguous-pending"
+
+
+@requires_ai_rules
+def test_multiple_pending_reply_to_matching_request_is_accepted(intake_env):
+    store = oai.PendingRequestStore()
+    store.register(_pending(request_id="r1", ask_message_id="40"))
+    store.register(_pending(request_id="r2", ask_message_id="41"))
+    raw = _tg_update(text="yes, restart it", reply_to_message={"message_id": 41})
+    out = oai.handle_chat_update(raw, store, config=intake_env.make_config(),
+                                 http_post=intake_env.http_post, now=NOW)
+    assert out is not None and out.status == "accepted"
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_unrelated_owner_message_goes_to_agent(intake_env):
+    store = oai.PendingRequestStore()
+    store.register(_pending())
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    event, source = _make_gateway_event(_tg_update(text="what is the weather"), text="what is the weather")
+    with patch.object(oai, "handle_telegram_update") as spy:
+        reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is None
+    spy.assert_not_called()
+    assert store.get_for_chat("telegram", OWNER_ID) is not None
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_reply_to_pending_request_is_taken_even_if_not_yes_no(intake_env):
+    store = oai.PendingRequestStore()
+    store.register(_pending())
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    raw = _tg_update(text="maybe later", reply_to_message={"message_id": 40})
+    event, source = _make_gateway_event(raw, text="maybe later")
+    reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is not None  # taken over (declined, asks again)
+    assert _read_store(intake_env.store_path) == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("exc", [
+    OSError("SECRET_ERR_TEXT"),
+    ValueError("SECRET_ERR_TEXT"),
+])
+def test_unexpected_errors_become_unavailable_and_log_type_only(intake_env, caplog, exc):
+    cfg = intake_env.make_config()
+    ca = oai.load_channel_approval(AI_RULES_DIR)
+    with patch.object(ca, "take_approval", side_effect=exc), caplog.at_level("DEBUG", logger=oai.logger.name):
+        out = oai.handle_telegram_update(_tg_update(), _pending(), config=cfg,
+                                         http_post=intake_env.http_post, now=NOW)
+    assert out.status == "unavailable"
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SECRET_ERR_TEXT" not in logged
+    assert type(exc).__name__ in logged
+    assert _read_store(intake_env.store_path) == []
+
+
+@requires_ai_rules
+def test_ar_refused_from_issue_and_corrupt_store_are_unavailable(intake_env, caplog):
+    cfg = intake_env.make_config()
+    ca = oai.load_channel_approval(AI_RULES_DIR)
+    refused = ca.ar.Refused("bad-time", "SECRET_ERR_TEXT")
+    with patch.object(ca.ar, "issue", side_effect=refused), caplog.at_level("DEBUG", logger=oai.logger.name):
+        out = oai.handle_telegram_update(_tg_update(), _pending(), config=cfg,
+                                         http_post=intake_env.http_post, now=NOW)
+    assert out.status == "unavailable"
+    assert intake_env.posts == []
+    assert "SECRET_ERR_TEXT" not in "\n".join(r.getMessage() for r in caplog.records)
+    with patch.object(ca, "RecordStore", side_effect=ValueError("SECRET_ERR_TEXT")):
+        out = oai.handle_telegram_update(_tg_update(), _pending(), config=cfg,
+                                         http_post=intake_env.http_post, now=NOW)
+    assert out.status == "unavailable"
+    assert intake_env.posts == []
+
+
+def test_register_from_approval_prompt_flag_off_registers_nothing():
+    store = oai.PendingRequestStore()
+    rid = oai.register_from_approval_prompt(
+        config=oai.OwnerIntakeConfig(enabled=False), store=store, platform="telegram",
+        chat_type="dm", chat_id=OWNER_ID, question="Run X?", target="host-a", step="exec",
+        risk="low", issue_id="JOSA-1",
+    )
+    assert rid is None and store.list_pending() == []
+
+
+def test_register_from_approval_prompt_flag_on_registers_private_telegram_only():
+    store = oai.PendingRequestStore()
+    cfg = oai.OwnerIntakeConfig(enabled=True)
+    kw = dict(config=cfg, store=store, question="Run X?", target="host-a", step="exec",
+              risk="low", issue_id="JOSA-1")
+    assert oai.register_from_approval_prompt(platform="slack", chat_type="dm", chat_id=OWNER_ID, **kw) is None
+    assert oai.register_from_approval_prompt(platform="telegram", chat_type="group", chat_id=OWNER_ID, **kw) is None
+    rid = oai.register_from_approval_prompt(platform="telegram", chat_type="dm", chat_id=OWNER_ID, **kw)
+    assert rid
+    (req,) = store.list_pending()
+    assert (req.question, req.target, req.step, req.chat_id) == ("Run X?", "host-a", "exec", OWNER_ID)
+    oai.set_pending_ask_message_id(rid, "77", store=store)
+    assert store.list_pending()[0].ask_message_id == "77"
+
+
+def test_register_from_approval_prompt_hard_risk_sets_hard_line():
+    store = oai.PendingRequestStore()
+    oai.register_from_approval_prompt(
+        config=oai.OwnerIntakeConfig(enabled=True), store=store, platform="telegram",
+        chat_type="dm", chat_id=OWNER_ID, question="Delete?", target="t", step="s",
+        risk="hard_line", issue_id="JOSA-1")
+    assert store.list_pending()[0].hard_line
+
+
+# ---------------------------------------------------------------------------
+# 7. PR 7 review fixes: register after confirmed send, short yes/no only, issue_id required
+# ---------------------------------------------------------------------------
+
+import concurrent.futures as _cf  # noqa: E402
+
+
+class _SendResult:
+    def __init__(self, success=True, message_id="555"):
+        self.success = success
+        self.message_id = message_id
+
+
+class _ButtonAdapter:
+    def __init__(self, result=None, exc=None):
+        self._result, self._exc = result, exc
+        self.typed_command_prefix = "/"
+
+    def pause_typing_for_chat(self, chat_id): ...
+
+    async def send_exec_approval(self, **kw):
+        if self._exc:
+            raise self._exc
+        return self._result
+
+    async def send(self, chat_id, msg, metadata=None):
+        return _SendResult(True, "901")
+
+
+class _TextAdapter(_ButtonAdapter):
+    send_exec_approval = None  # no buttons: plain-text path
+
+
+def _runner(adapter, monkeypatch, store, *, enabled=True):
+    from gateway.run_turn_runner import TurnRunner
+    r = TurnRunner.__new__(TurnRunner)
+    source = SimpleNamespace(platform=Platform.TELEGRAM, chat_type="dm", chat_id=OWNER_ID)
+    r._ctx = SimpleNamespace(source=source, session_key="sk", _status_adapter=adapter,
+                             _status_chat_id=OWNER_ID, _status_thread_metadata=None)
+    r._close_native_stream_boundary = lambda *a, **k: False
+
+    def _schedule(coro, _msg):
+        fut = _cf.Future()
+        import asyncio
+        try:
+            fut.set_result(asyncio.run(coro))
+        except Exception as exc:  # noqa: BLE001
+            fut.set_exception(exc)
+        return fut
+
+    r._schedule = _schedule
+    monkeypatch.setattr(oai, "_DEFAULT_PENDING_STORE", store)
+    monkeypatch.setattr(oai, "load_intake_config", lambda: oai.OwnerIntakeConfig(enabled=enabled))
+    observers = []
+    import tools.approval as ta
+    monkeypatch.setattr(ta, "observe_gateway_settle", lambda sk, rid, obs: observers.append(obs) or True)
+    monkeypatch.setattr(ta, "register_gateway_settle", lambda *a: True)
+    return r, observers
+
+
+_DATA = {"request_id": "a1", "command": "ls", "description": "d", "issue_id": "JOSA-9", "timeout_s": 120}
+
+
+def test_hook_registers_only_after_confirmed_send_with_button_message_id(monkeypatch):
+    store = oai.PendingRequestStore()
+    r, _ = _runner(_ButtonAdapter(_SendResult(True, "555")), monkeypatch, store)
+    r._render_approval_sync(dict(_DATA))
+    (req,) = store.list_pending()
+    assert req.ask_message_id == "555" and req.issue_id == "JOSA-9"
+
+
+def test_hook_registers_with_text_path_message_id(monkeypatch):
+    store = oai.PendingRequestStore()
+    r, _ = _runner(_TextAdapter(), monkeypatch, store)
+    r._render_approval_sync(dict(_DATA))
+    (req,) = store.list_pending()
+    assert req.ask_message_id == "901"
+
+
+def test_hook_does_not_register_when_send_fails_or_declined(monkeypatch):
+    store = oai.PendingRequestStore()
+    r, _ = _runner(_ButtonAdapter(_SendResult(False, None)), monkeypatch, store)
+    # button send fails -> text fallback also fails
+    r._ctx._status_adapter.send = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    r._render_approval_sync(dict(_DATA))
+    assert store.list_pending() == []
+
+
+def test_hook_clears_pending_when_approval_settles(monkeypatch):
+    store = oai.PendingRequestStore()
+    r, observers = _runner(_ButtonAdapter(_SendResult(True, "555")), monkeypatch, store)
+    r._render_approval_sync(dict(_DATA))
+    assert len(store.list_pending()) == 1 and observers
+    for reason in ("resolved", "timeout", "notify_failed"):
+        observers[0](reason)
+    assert store.list_pending() == []
+
+
+def test_hook_expiry_capped_at_prompt_timeout(monkeypatch):
+    clock = _Clock()
+    store = oai.PendingRequestStore(clock=clock)
+    r, _ = _runner(_ButtonAdapter(_SendResult(True, "555")), monkeypatch, store)
+    r._render_approval_sync(dict(_DATA))  # timeout_s=120
+    clock.now = NOW + dt.timedelta(seconds=119)
+    assert len(store.list_pending()) == 1
+    clock.now = NOW + dt.timedelta(seconds=121)
+    assert store.list_pending() == []
+
+
+def test_hook_expiry_never_exceeds_24h(monkeypatch):
+    clock = _Clock()
+    store = oai.PendingRequestStore(clock=clock)
+    r, _ = _runner(_ButtonAdapter(_SendResult(True, "555")), monkeypatch, store)
+    r._render_approval_sync({**_DATA, "timeout_s": 10 * 24 * 3600})
+    clock.now = NOW + dt.timedelta(hours=24, seconds=1)
+    assert store.list_pending() == []
+
+
+def test_hook_requires_issue_id_and_never_uses_session_key_target(monkeypatch):
+    store = oai.PendingRequestStore()
+    r, _ = _runner(_ButtonAdapter(_SendResult(True, "555")), monkeypatch, store)
+    r._render_approval_sync({k: v for k, v in _DATA.items() if k != "issue_id"})
+    assert store.list_pending() == []
+    r._render_approval_sync(dict(_DATA))
+    (req,) = store.list_pending()
+    assert req.target == "hermes-exec" and "sk" not in req.target
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("yes", True), ("Y", True), ("no.", True), ("n", True), ("approve", True),
+    ("deny", True), ("yes please", True),
+    ("yes, restart it and also check the logs", False),
+    ("no I do not think that is right", False),
+    ("approve the deploy then email me", False), ("what is the weather", False),
+])
+def test_bare_yes_no_for_ambiguous(text, expected):
+    assert oai.is_bare_yes_no(text) is expected
+
+
+def test_ambiguous_long_message_passes_through_to_agent():
+    store = oai.PendingRequestStore()
+    store.register(_pending(request_id="r1", ask_message_id="40"))
+    store.register(_pending(request_id="r2", ask_message_id="41"))
+    cfg = oai.OwnerIntakeConfig(enabled=True)
+    long_ = "yes, but first tell me which of the two requests this is about"
+    assert oai.handle_chat_update(_tg_update(text=long_), store, config=cfg) is None
+    out = oai.handle_chat_update(_tg_update(text="yes"), store, config=cfg)
+    assert out.status == "declined" and out.code == "ambiguous-pending"

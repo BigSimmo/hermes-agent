@@ -716,6 +716,61 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,
                                         timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
 
+    def _register_owner_approval_request(self, approval_data: dict, command: str, description: str, message_id=None):
+        """Register this exec-approval prompt as a pending owner request (Telegram private chat only).
+
+        Call only after the prompt send is confirmed. Inert unless ``approvals.owner_intake.enabled``
+        is True; never raises. Needs an ``issue_id`` in the approval data (no issue, no registration);
+        the target is ``approval_data["target"]`` or a fixed ``hermes-exec``, never the session key.
+        Expiry is the prompt timeout, at most 24 h. The pending request is cleared when the approval
+        settles by any path. The reply path is ``gateway/run_inbound.py::_hm_owner_approval_reply``.
+        """
+        try:
+            from agent import owner_approval_intake as oai
+            source = getattr(self._ctx, "source", None)
+            if getattr(source, "platform", None) != Platform.TELEGRAM:
+                return None
+            issue_id = str(approval_data.get("issue_id") or "").strip()
+            if not issue_id:
+                return None
+            timeout_s = approval_data.get("timeout_s")
+            if timeout_s is None:
+                from gateway.platforms.base_exec_approval import approval_timeout_seconds
+                timeout_s = approval_timeout_seconds()
+            request_id = oai.register_from_approval_prompt(
+                config=oai.load_intake_config(),
+                platform="telegram",
+                chat_type=str(getattr(source, "chat_type", "") or ""),
+                chat_id=str(getattr(source, "chat_id", "") or ""),
+                question=f"{description}: {command}",
+                target=str(approval_data.get("target") or "hermes-exec"),
+                step=str(approval_data.get("step") or "exec-approval"),
+                risk=str(approval_data.get("risk") or "low"),
+                issue_id=issue_id,
+                ask_message_id=str(message_id or ""),
+                ttl_s=min(float(timeout_s), 24 * 3600) if timeout_s and float(timeout_s) > 0 else None,
+            )
+            if request_id:
+                self._clear_owner_approval_on_settle(approval_data, request_id)
+            return request_id
+        except Exception as exc:
+            logger.debug("owner approval registration skipped (%s)", type(exc).__name__)
+            return None
+
+    def _clear_owner_approval_on_settle(self, approval_data: dict, request_id: str) -> None:
+        """Drop the pending owner request once the approval wait ends (button, timeout, decline, ...)."""
+        from agent import owner_approval_intake as oai
+        from tools.approval import observe_gateway_settle
+
+        def _clear(_reason: str = "") -> None:
+            oai.clear_pending_request(request_id)
+
+        gateway_request_id = approval_data.get("request_id")
+        session_key = self._ctx.session_key or ""
+        if not (gateway_request_id and session_key and observe_gateway_settle(session_key, gateway_request_id, _clear)):
+            # Nothing left to observe (already resolved, or no ids): do not leave it pending.
+            _clear()
+
     def _render_approval_sync(self, approval_data: dict) -> None:
         """Send the approval request from the agent thread: the adapter's interactive button
         approvals (``send_exec_approval``) when available, else plain text with ``/approve`` steps."""
@@ -747,6 +802,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     raise RuntimeError("send_exec_approval: loop unavailable")
                 outcome = _approval_send_outcome(fut, timeout=15)
                 if outcome == "sent":
+                    self._register_owner_approval_request(
+                        approval_data, cmd, desc, getattr(fut.result(timeout=0), "message_id", None))
                     # Without this, a card whose timer runs out keeps live buttons and nobody
                     # learns the command did NOT run (only the TUI registered a settle hook).
                     register_timeout_notice(
@@ -807,7 +864,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 adapter.send(ctx._status_chat_id, msg, metadata=_interim_metadata(metadata)), "Approval text-send scheduling error",
             )
             if fut is not None:
-                fut.result(timeout=15)
+                sent = fut.result(timeout=15)
+                if getattr(sent, "success", True) is not False:
+                    self._register_owner_approval_request(
+                        approval_data, cmd, desc, getattr(sent, "message_id", None))
                 # No card to edit on the text path: the prompt has no buttons to drop and carries
                 # the /approve instructions, so the timeout notice is posted as a new message.
                 register_timeout_notice(self, approval_data, command=cmd, card_message_id=None)

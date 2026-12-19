@@ -23,48 +23,28 @@ def _config(tmp_path: Path, body: str) -> Path:
 GOOD = f"approvals:\n  mode: manual\n  remote_ask:\n    telegram_chat_ids: ['{TG}']\n    sms_numbers: ['{SMS}']\n"
 
 
-def test_loads_a_valid_block(tmp_path):
-    cfg = ga.load_remote_ask_config(_config(tmp_path, GOOD))
-    assert cfg == ga.RemoteAskConfig((TG,), (SMS,))
-
-
-def test_telegram_only_is_valid(tmp_path):
-    cfg = ga.load_remote_ask_config(_config(tmp_path, f"approvals:\n  remote_ask:\n    telegram_chat_ids: ['{TG}']\n"))
-    assert cfg == ga.RemoteAskConfig((TG,), ())
-
-
-@pytest.mark.parametrize("body", [
-    "",                                                                                       # empty
-    "approvals:\n  mode: manual\n",                                                           # no block
-    "approvals:\n  remote_ask:\n",                                                            # null block
-    "approvals:\n  remote_ask: {}\n",                                                         # empty block
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: []\n",                                # empty list
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: '{TG}'\n",                            # not a list
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: [12345]\n",                           # non-string id
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: [' {TG}']\n",                         # padded id
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: ['{TG}', '{TG}']\n",                  # repeated id
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: ['{TG}']\n    everyone: true\n",      # unknown key
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: ['{TG}']\n  remote_ask:\n    sms_numbers: ['{SMS}']\n",  # duplicate key
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: ['{TG}']\n    telegram_chat_ids: ['x']\n",             # duplicate inner key
-    f"x: &a\n  telegram_chat_ids: ['{TG}']\napprovals:\n  remote_ask: *a\n",                  # alias
-    f"approvals:\n  remote_ask:\n    telegram_chat_ids: ['{TG}']\n---\napprovals: {{}}\n",    # two documents
-    "approvals: [\n",                                                                          # malformed
-    "- just\n- a list\n",                                                                      # wrong shape
+@pytest.mark.parametrize("body, expected", [
+    (GOOD, True),
+    ("approvals:\n  remote_ask:\n", True),
+    ("approvals:\n  remote_ask: {}\n", True),
+    ("approvals: [\n  remote_ask", True),                   # malformed, but the key is still noticed
+    ("", False),
+    ("approvals:\n  mode: manual\n", False),
+    ("- just\n- a list\n", False),
 ])
-def test_anything_not_exactly_right_is_no_config(tmp_path, body):
-    assert ga.load_remote_ask_config(_config(tmp_path, body)) is None
+def test_leftover_remote_ask_key_is_detected(tmp_path, body, expected):
+    assert ga.remote_ask_configured(_config(tmp_path, body)) is expected
 
 
-def test_missing_file_is_no_config(tmp_path):
-    assert ga.load_remote_ask_config(tmp_path / "nope.yaml") is None
+def test_missing_file_has_no_remote_ask(tmp_path):
+    assert ga.remote_ask_configured(tmp_path / "nope.yaml") is False
 
 
-def test_allowlist_file_format_matches_what_the_guard_reads(tmp_path):
-    path = ga.write_ask_allowlist(ga.RemoteAskConfig((TG,), (SMS,)), tmp_path)
-    assert path.name == "ask-allowlist.json"
-    assert json.loads(path.read_text()) == {"version": 1, "telegram": {"chat_ids": [TG]}, "sms": {"numbers": [SMS]}}
-    path = ga.write_ask_allowlist(ga.RemoteAskConfig((TG,), ()), tmp_path)
-    assert json.loads(path.read_text()) == {"version": 1, "telegram": {"chat_ids": [TG]}}
+def test_remote_ask_support_is_gone():
+    for name in ("RemoteAskConfig", "load_remote_ask_config", "write_ask_allowlist"):
+        assert not hasattr(ga, name), name
+    with pytest.raises(ImportError):
+        __import__("agent.approval_routing")
 
 
 @pytest.fixture
@@ -103,18 +83,23 @@ def test_unattended_contexts_are_never_attested(tmp_path, no_atexit, what, kwarg
     assert ga.NONCE_ENV not in os.environ
 
 
-def test_gateway_attested_only_with_a_valid_remote_ask_block(tmp_path, no_atexit):
-    cfg_path = _config(tmp_path, GOOD)
+def test_gateway_is_never_attested_and_a_leftover_remote_ask_is_inert(tmp_path, no_atexit, caplog):
     run = tmp_path / "run"
-    assert ga.attest_gateway_process(config_path=cfg_path, directory=run) is True
-    assert json.loads((run / "ask-allowlist.json").read_text())["telegram"]["chat_ids"] == [TG]
-    assert (run / "interactive-session.json").exists()
-    os.environ.pop(ga.NONCE_ENV, None)
-    # Config becomes invalid: the stale allowlist is removed so the guard keeps denying.
-    bad = _config(tmp_path, "approvals:\n  remote_ask:\n    telegram_chat_ids: ['a']\n    telegram_chat_ids: ['b']\n")
-    assert ga.attest_gateway_process(config_path=bad, directory=run) is False
-    assert not (run / "ask-allowlist.json").exists()
+    run.mkdir()
+    (run / "ask-allowlist.json").write_text("{}", encoding="utf-8")  # stale file from an older version
+    with caplog.at_level("WARNING", logger=ga.logger.name):
+        assert ga.attest_gateway_process(config_path=_config(tmp_path, GOOD), directory=run) is False
+    assert sum("approvals.remote_ask is no longer supported" in r.getMessage() for r in caplog.records) == 1
+    assert not (run / "ask-allowlist.json").exists()      # the guard keeps denying
+    assert not (run / "interactive-session.json").exists()
     assert ga.NONCE_ENV not in os.environ
+
+
+def test_gateway_without_remote_ask_is_quiet_and_unattested(tmp_path, no_atexit, caplog):
+    with caplog.at_level("WARNING", logger=ga.logger.name):
+        assert ga.attest_gateway_process(config_path=_config(tmp_path, "approvals:\n  mode: manual\n"), directory=tmp_path / "run") is False
+    assert not caplog.records
+    assert not (tmp_path / "run" / "interactive-session.json").exists()
 
 
 def test_cli_and_gateway_records_coexist_and_expired_ones_are_dropped(tmp_path):
@@ -127,23 +112,6 @@ def test_cli_and_gateway_records_coexist_and_expired_ones_are_dropped(tmp_path):
     assert pids == [333]
     ga.remove_attestation(pid=333, directory=tmp_path)
     assert not (tmp_path / "interactive-session.json").exists()
-
-
-def test_announcements_and_allowlist_use_only_the_configured_destinations(tmp_path):
-    """Routing has no destinations of its own: every announcement and allowlist entry comes from config."""
-    from agent import approval_routing as ar
-    other_tg, other_sms = "FAKE-TG-CHAT-0002", "+15550100002"
-    cfg = ga.RemoteAskConfig((TG, other_tg), (SMS, other_sms))
-    sent = []
-    ar.announce("shared-guard:protected-delete:x", "Delete a protected path", request_id="f6" * 16, cfg=cfg,
-                sender=lambda platform, dest, text: sent.append((platform, dest)) or True)
-    assert sorted(sent) == sorted([("telegram", TG), ("telegram", other_tg), ("sms", SMS), ("sms", other_sms)])
-    doc = json.loads(ga.write_ask_allowlist(cfg, tmp_path).read_text())
-    assert doc == {"version": 1, "telegram": {"chat_ids": [TG, other_tg]}, "sms": {"numbers": [SMS, other_sms]}}
-    sent.clear()
-    assert ar.announce("shared-guard:protected-delete:x", "Delete", request_id="a7" * 16, cfg=ga.RemoteAskConfig((), ()),
-                       sender=lambda *a: sent.append(a) or True)["sent"] == []
-    assert sent == []
 
 
 def test_concurrent_launchers_keep_each_others_attestation(tmp_path):
@@ -162,26 +130,6 @@ def test_concurrent_launchers_keep_each_others_attestation(tmp_path):
         w.join()
     pids = sorted(r["pid"] for r in json.loads((tmp_path / "interactive-session.json").read_text())["sessions"])
     assert pids == list(range(100, 108))
-
-
-def test_own_emails_are_read_lowercased_and_are_optional(tmp_path):
-    body = f"approvals:\n  remote_ask:\n    telegram_chat_ids: ['{TG}']\n    own_emails: ['Own.Address@Example.invalid', 'second@example.invalid']\n"
-    cfg = ga.load_remote_ask_config(_config(tmp_path, body))
-    assert cfg.own_emails == ("own.address@example.invalid", "second@example.invalid")
-    assert ga.load_remote_ask_config(_config(tmp_path, GOOD)).own_emails == ()
-
-
-@pytest.mark.parametrize("value", ["'one@example.invalid'", "[]", "[12]", "['not an address']", "['a@example.invalid', 'a@example.invalid']"])
-def test_unusable_own_emails_mean_none_but_do_not_disable_remote_asks(tmp_path, value):
-    body = f"approvals:\n  remote_ask:\n    telegram_chat_ids: ['{TG}']\n    own_emails: {value}\n"
-    cfg = ga.load_remote_ask_config(_config(tmp_path, body))
-    assert cfg is not None and cfg.own_emails == ()
-
-
-def test_own_emails_never_reach_the_guard_allowlist(tmp_path):
-    cfg = ga.RemoteAskConfig((TG,), (SMS,), ("own.address@example.invalid",))
-    path = ga.write_ask_allowlist(cfg, tmp_path)
-    assert "own" not in path.read_text() and "example" not in path.read_text()
 
 
 def test_a_planted_lock_link_is_refused_and_its_target_is_left_alone(tmp_path):

@@ -716,6 +716,42 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,
                                         timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
 
+    def _register_owner_approval_request(self, approval_data: dict, command: str, description: str):
+        """Register this exec-approval prompt as a pending owner request (Telegram private chat only).
+
+        Inert unless ``approvals.owner_intake.enabled`` is True; never raises. The reply path is
+        ``gateway/run_inbound.py::_hm_owner_approval_reply``. Scope: target = approval ``target`` or
+        the session key, step = approval ``step`` or ``exec-approval``; risk = ``risk`` in approval_data.
+        """
+        try:
+            from agent import owner_approval_intake as oai
+            source = getattr(self._ctx, "source", None)
+            if getattr(source, "platform", None) != Platform.TELEGRAM:
+                return None
+            return oai.register_from_approval_prompt(
+                config=oai.load_intake_config(),
+                platform="telegram",
+                chat_type=str(getattr(source, "chat_type", "") or ""),
+                chat_id=str(getattr(source, "chat_id", "") or ""),
+                question=f"{description}: {command}",
+                target=str(approval_data.get("target") or self._ctx.session_key or "hermes-exec"),
+                step=str(approval_data.get("step") or "exec-approval"),
+                risk=str(approval_data.get("risk") or "low"),
+                issue_id=str(approval_data.get("issue_id") or ""),
+            )
+        except Exception as exc:
+            logger.debug("owner approval registration skipped (%s)", type(exc).__name__)
+            return None
+
+    def _note_owner_approval_ask_message(self, request_id: str, message_id) -> None:
+        if not message_id:
+            return
+        try:
+            from agent import owner_approval_intake as oai
+            oai.set_pending_ask_message_id(request_id, str(message_id))
+        except Exception as exc:
+            logger.debug("owner approval ask-message note skipped (%s)", type(exc).__name__)
+
     def _render_approval_sync(self, approval_data: dict) -> None:
         """Send the approval request from the agent thread: the adapter's interactive button
         approvals (``send_exec_approval``) when available, else plain text with ``/approve`` steps."""
@@ -732,6 +768,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         cmd = _redact_approval_command(approval_data.get("command", ""))
         desc = _redact_approval_command(approval_data.get("description")) or ea_default_reason_text()
         flags = {k: approval_data.get(k, d) for k, d in (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
+        owner_request_id = self._register_owner_approval_request(approval_data, cmd, desc)
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
             try:
@@ -747,6 +784,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     raise RuntimeError("send_exec_approval: loop unavailable")
                 outcome = _approval_send_outcome(fut, timeout=15)
                 if outcome == "sent":
+                    if owner_request_id:
+                        self._note_owner_approval_ask_message(
+                            owner_request_id, getattr(fut.result(timeout=0), "message_id", None))
                     # Without this, a card whose timer runs out keeps live buttons and nobody
                     # learns the command did NOT run (only the TUI registered a settle hook).
                     register_timeout_notice(

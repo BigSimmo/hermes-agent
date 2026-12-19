@@ -88,6 +88,16 @@ jobs:
         run: |
           "$HERMES_PYTHON" -c "import sqlite3, sys, hermes_state_wal as w; v = w.is_sqlite_wal_reset_vulnerable(); print(f'Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}, WAL-reset vulnerable: {v}'); sys.exit(1 if v else 0)"
 
+      - name: Check out ai-rules (owner-approval intake tests)
+        # tests/agent/test_owner_approval_intake.py runs its end-to-end suite against the real
+        # channel_approval.py; it skips without AI_RULES_DIR.
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          repository: BigSimmo/ai-rules
+          ref: main
+          path: ai-rules
+          token: ${{ secrets.AI_RULES_READ_TOKEN || github.token }}
+
       - name: Restore per-file duration cache
         # scripts/run_tests_parallel.py raises a file's timeout to
         # 3x its last healthy duration (_effective_file_timeout) so a
@@ -116,6 +126,7 @@ jobs:
           scripts/run_tests.sh
         env:
           HERMES_TEST_SLICE: ${{ matrix.slice }}/3
+          AI_RULES_DIR: ${{ github.workspace }}/ai-rules
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_WORKERS: 32
           HERMES_TEST_FILE_TIMEOUT: 600

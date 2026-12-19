@@ -1198,32 +1198,21 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
             if pending_store.get_for_chat("telegram", str(getattr(source, "chat_id", "") or "")) is not None:
                 _oai.logger.warning("Owner approval intake refused: missing raw Telegram update (code=missing-raw-update)")
             return None
-        raw_chat_id = _oai.extract_chat_id(raw_message) or str(getattr(source, "chat_id", "") or "")
-        reply_to_msg_id = _oai.extract_reply_to_message_id(raw_message)
-        pending = pending_store.get_for_chat(
-            "telegram",
-            raw_chat_id,
-            reply_to_message_id=reply_to_msg_id,
-        )
-        if pending is None:
-            return None
         http_post = getattr(self, "_owner_approval_http_post", None)
         now_fn = getattr(self, "_owner_approval_now", None)
         now_val = now_fn() if callable(now_fn) else None
+        # Only replies to a pending request, or yes/no answers, are taken; the rest goes to the agent.
         outcome = await asyncio.to_thread(
-            _oai.handle_telegram_update,
+            _oai.handle_chat_update,
             raw_message,
-            pending,
+            pending_store,
             config=intake_cfg,
             inbound=True,
             edited_override=bool(getattr(event, "edit_revision", None)),
             http_post=http_post,
             now=now_val,
         )
-        if outcome.status == "accepted":
-            pending_store.clear(pending.request_id)
-            return outcome.reply_text
-        if outcome.status in ("declined", "delivery_failed"):
+        if outcome is not None and outcome.status in ("accepted", "declined", "delivery_failed"):
             return outcome.reply_text
         return None
 

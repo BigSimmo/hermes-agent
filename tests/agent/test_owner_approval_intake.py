@@ -656,3 +656,187 @@ async def test_gateway_hook_rejects_internal_and_missing_raw_message(intake_env)
 
     assert _read_store(intake_env.store_path) == []
     assert intake_env.posts == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Review hardening (B4 / J2b): ambiguity, expiry, narrow takeover, fail-closed, wiring
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self, start: dt.datetime = NOW):
+        self.now = start
+
+    def __call__(self) -> dt.datetime:
+        return self.now
+
+
+def test_pending_requests_expire_after_24h_with_injectable_clock():
+    clock = _Clock()
+    store = oai.PendingRequestStore(clock=clock)
+    store.register(_pending())
+    clock.now = NOW + dt.timedelta(hours=23, minutes=59)
+    assert store.get_for_chat("telegram", OWNER_ID) is not None
+    clock.now = NOW + dt.timedelta(hours=24, seconds=1)
+    assert store.get_for_chat("telegram", OWNER_ID) is None
+    assert store.list_pending() == []
+
+
+def test_select_single_pending_bare_yes_is_unchanged():
+    store = oai.PendingRequestStore()
+    store.register(_pending())
+    sel = store.select_for_chat("telegram", OWNER_ID)
+    assert sel.pending is not None and not sel.ambiguous
+
+
+def test_select_multiple_pending_without_matching_reply_is_ambiguous():
+    store = oai.PendingRequestStore()
+    store.register(_pending(request_id="r1", ask_message_id="40"))
+    store.register(_pending(request_id="r2", ask_message_id="41"))
+    assert store.select_for_chat("telegram", OWNER_ID).ambiguous
+    assert store.select_for_chat("telegram", OWNER_ID, reply_to_message_id="99").ambiguous
+    sel = store.select_for_chat("telegram", OWNER_ID, reply_to_message_id="41")
+    assert sel.pending is not None and sel.pending.request_id == "r2" and not sel.ambiguous
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("yes", True), ("Yes, restart it", True), ("no", True), ("nope", True),
+    ("approve", True), ("deny", True),
+    ("what is the weather", False), ("yesterday I went home", False), ("", False),
+    ("please look at the logs", False),
+])
+def test_looks_like_yes_no(text, expected):
+    assert oai.looks_like_yes_no(text) is expected
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_ambiguous_pending_bare_yes_declined_no_record(intake_env):
+    store = oai.PendingRequestStore()
+    store.register(_pending(request_id="r1", ask_message_id="40"))
+    store.register(_pending(request_id="r2", ask_message_id="41"))
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    event, source = _make_gateway_event(_tg_update(text="yes"), text="yes")
+    reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is not None
+    assert _read_store(intake_env.store_path) == []
+    assert intake_env.posts == []
+    out = oai.handle_chat_update(
+        _tg_update(text="yes"), store, config=intake_env.make_config(),
+        http_post=intake_env.http_post, now=NOW,
+    )
+    assert out.status == "declined" and out.code == "ambiguous-pending"
+
+
+@requires_ai_rules
+def test_multiple_pending_reply_to_matching_request_is_accepted(intake_env):
+    store = oai.PendingRequestStore()
+    store.register(_pending(request_id="r1", ask_message_id="40"))
+    store.register(_pending(request_id="r2", ask_message_id="41"))
+    raw = _tg_update(text="yes, restart it", reply_to_message={"message_id": 41})
+    out = oai.handle_chat_update(raw, store, config=intake_env.make_config(),
+                                 http_post=intake_env.http_post, now=NOW)
+    assert out is not None and out.status == "accepted"
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_unrelated_owner_message_goes_to_agent(intake_env):
+    store = oai.PendingRequestStore()
+    store.register(_pending())
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    event, source = _make_gateway_event(_tg_update(text="what is the weather"), text="what is the weather")
+    with patch.object(oai, "handle_telegram_update") as spy:
+        reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is None
+    spy.assert_not_called()
+    assert store.get_for_chat("telegram", OWNER_ID) is not None
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_reply_to_pending_request_is_taken_even_if_not_yes_no(intake_env):
+    store = oai.PendingRequestStore()
+    store.register(_pending())
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    raw = _tg_update(text="maybe later", reply_to_message={"message_id": 40})
+    event, source = _make_gateway_event(raw, text="maybe later")
+    reply = await gw._hm_pending_reply_intercepts(event, source, "k")
+    assert reply is not None  # taken over (declined, asks again)
+    assert _read_store(intake_env.store_path) == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("exc", [
+    OSError("SECRET_ERR_TEXT"),
+    ValueError("SECRET_ERR_TEXT"),
+])
+def test_unexpected_errors_become_unavailable_and_log_type_only(intake_env, caplog, exc):
+    cfg = intake_env.make_config()
+    ca = oai.load_channel_approval(AI_RULES_DIR)
+    with patch.object(ca, "take_approval", side_effect=exc), caplog.at_level("DEBUG", logger=oai.logger.name):
+        out = oai.handle_telegram_update(_tg_update(), _pending(), config=cfg,
+                                         http_post=intake_env.http_post, now=NOW)
+    assert out.status == "unavailable"
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SECRET_ERR_TEXT" not in logged
+    assert type(exc).__name__ in logged
+    assert _read_store(intake_env.store_path) == []
+
+
+@requires_ai_rules
+def test_ar_refused_from_issue_and_corrupt_store_are_unavailable(intake_env, caplog):
+    cfg = intake_env.make_config()
+    ca = oai.load_channel_approval(AI_RULES_DIR)
+    refused = ca.ar.Refused("bad-time", "SECRET_ERR_TEXT")
+    with patch.object(ca.ar, "issue", side_effect=refused), caplog.at_level("DEBUG", logger=oai.logger.name):
+        out = oai.handle_telegram_update(_tg_update(), _pending(), config=cfg,
+                                         http_post=intake_env.http_post, now=NOW)
+    assert out.status == "unavailable"
+    assert intake_env.posts == []
+    assert "SECRET_ERR_TEXT" not in "\n".join(r.getMessage() for r in caplog.records)
+    with patch.object(ca, "RecordStore", side_effect=ValueError("SECRET_ERR_TEXT")):
+        out = oai.handle_telegram_update(_tg_update(), _pending(), config=cfg,
+                                         http_post=intake_env.http_post, now=NOW)
+    assert out.status == "unavailable"
+    assert intake_env.posts == []
+
+
+def test_register_from_approval_prompt_flag_off_registers_nothing():
+    store = oai.PendingRequestStore()
+    rid = oai.register_from_approval_prompt(
+        config=oai.OwnerIntakeConfig(enabled=False), store=store, platform="telegram",
+        chat_type="dm", chat_id=OWNER_ID, question="Run X?", target="host-a", step="exec",
+        risk="low", issue_id="JOSA-1",
+    )
+    assert rid is None and store.list_pending() == []
+
+
+def test_register_from_approval_prompt_flag_on_registers_private_telegram_only():
+    store = oai.PendingRequestStore()
+    cfg = oai.OwnerIntakeConfig(enabled=True)
+    kw = dict(config=cfg, store=store, question="Run X?", target="host-a", step="exec",
+              risk="low", issue_id="JOSA-1")
+    assert oai.register_from_approval_prompt(platform="slack", chat_type="dm", chat_id=OWNER_ID, **kw) is None
+    assert oai.register_from_approval_prompt(platform="telegram", chat_type="group", chat_id=OWNER_ID, **kw) is None
+    rid = oai.register_from_approval_prompt(platform="telegram", chat_type="dm", chat_id=OWNER_ID, **kw)
+    assert rid
+    (req,) = store.list_pending()
+    assert (req.question, req.target, req.step, req.chat_id) == ("Run X?", "host-a", "exec", OWNER_ID)
+    oai.set_pending_ask_message_id(rid, "77", store=store)
+    assert store.list_pending()[0].ask_message_id == "77"
+
+
+def test_register_from_approval_prompt_hard_risk_sets_hard_line():
+    store = oai.PendingRequestStore()
+    oai.register_from_approval_prompt(
+        config=oai.OwnerIntakeConfig(enabled=True), store=store, platform="telegram",
+        chat_type="dm", chat_id=OWNER_ID, question="Delete?", target="t", step="s",
+        risk="hard_line", issue_id="JOSA-1")
+    assert store.list_pending()[0].hard_line

@@ -12,12 +12,15 @@ in this module; every path and endpoint is supplied from runtime configuration.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import datetime as dt
 import importlib.util
 import json
 import logging
 import os
+import re
 import sys
+import uuid
 import threading
 import urllib.error
 import urllib.parse
@@ -106,20 +109,87 @@ class IntakeOutcome:
     failed_sinks: dict[str, str] = field(default_factory=dict)
 
 
-class PendingRequestStore:
-    """In-memory registry of pending owner requests keyed by request_id."""
+PENDING_TTL = dt.timedelta(hours=24)
 
-    def __init__(self) -> None:
+
+@dataclass(frozen=True)
+class PendingSelection:
+    """Result of picking the pending request a message answers."""
+
+    pending: Optional[PendingOwnerRequest] = None
+    ambiguous: bool = False
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+class PendingRequestStore:
+    """In-memory registry of pending owner requests keyed by request_id (24 h expiry)."""
+
+    def __init__(
+        self,
+        *,
+        clock: Optional[Callable[[], dt.datetime]] = None,
+        ttl: dt.timedelta = PENDING_TTL,
+    ) -> None:
         self._lock = threading.RLock()
         self._requests: dict[str, PendingOwnerRequest] = {}
+        self._registered: dict[str, dt.datetime] = {}
+        self._clock = clock or _utcnow
+        self._ttl = ttl
 
     def register(self, request: PendingOwnerRequest) -> None:
         with self._lock:
             self._requests[request.request_id] = request
+            self._registered[request.request_id] = self._clock()
 
     def clear(self, request_id: str) -> Optional[PendingOwnerRequest]:
         with self._lock:
+            self._registered.pop(request_id, None)
             return self._requests.pop(request_id, None)
+
+    def set_ask_message_id(self, request_id: str, ask_message_id: str) -> bool:
+        with self._lock:
+            req = self._requests.get(request_id)
+            if req is None:
+                return False
+            self._requests[request_id] = dataclasses.replace(req, ask_message_id=str(ask_message_id))
+            return True
+
+    def _prune_locked(self) -> None:
+        cutoff = self._clock() - self._ttl
+        for rid in [r for r, t in self._registered.items() if t <= cutoff]:
+            self._registered.pop(rid, None)
+            self._requests.pop(rid, None)
+
+    def select_for_chat(
+        self,
+        channel: str,
+        chat_id: str,
+        *,
+        reply_to_message_id: str = "",
+    ) -> PendingSelection:
+        """Pick the request a message answers. A reply matching one request selects it; with a
+        single pending request it is selected; with several and no matching reply it is ambiguous."""
+        chat_str = str(chat_id or "")
+        reply_str = str(reply_to_message_id or "")
+        with self._lock:
+            self._prune_locked()
+            matches = [
+                req
+                for req in self._requests.values()
+                if req.channel == channel and req.chat_id == chat_str
+            ]
+        if not matches:
+            return PendingSelection()
+        if reply_str:
+            for req in matches:
+                if (req.ask_message_id and req.ask_message_id == reply_str) or req.request_id == reply_str:
+                    return PendingSelection(pending=req)
+        if len(matches) == 1:
+            return PendingSelection(pending=matches[0])
+        return PendingSelection(ambiguous=True)
 
     def get_for_chat(
         self,
@@ -128,24 +198,14 @@ class PendingRequestStore:
         *,
         reply_to_message_id: str = "",
     ) -> Optional[PendingOwnerRequest]:
-        chat_str = str(chat_id or "")
-        reply_str = str(reply_to_message_id or "")
-        with self._lock:
-            matches = [
-                req
-                for req in self._requests.values()
-                if req.channel == channel and req.chat_id == chat_str
-            ]
-        if not matches:
-            return None
-        if reply_str:
-            for req in matches:
-                if (req.ask_message_id and req.ask_message_id == reply_str) or req.request_id == reply_str:
-                    return req
-        return matches[-1]
+        """The request a message answers, or None (none pending, or ambiguous)."""
+        return self.select_for_chat(
+            channel, chat_id, reply_to_message_id=reply_to_message_id
+        ).pending
 
     def list_pending(self) -> list[PendingOwnerRequest]:
         with self._lock:
+            self._prune_locked()
             return list(self._requests.values())
 
 
@@ -162,6 +222,73 @@ def register_pending_request(request: PendingOwnerRequest) -> None:
 
 def clear_pending_request(request_id: str) -> Optional[PendingOwnerRequest]:
     return _DEFAULT_PENDING_STORE.clear(request_id)
+
+
+def set_pending_ask_message_id(
+    request_id: str, ask_message_id: str, *, store: Optional[PendingRequestStore] = None
+) -> bool:
+    """Record the Telegram message_id of the sent prompt so a reply-to can select this request."""
+    return (store or _DEFAULT_PENDING_STORE).set_ask_message_id(request_id, ask_message_id)
+
+
+def register_from_approval_prompt(
+    *,
+    config: OwnerIntakeConfig,
+    platform: str,
+    chat_type: str,
+    chat_id: str,
+    question: str,
+    target: str,
+    step: str,
+    risk: str = "low",
+    issue_id: str = "",
+    asked_by: str = "",
+    store: Optional[PendingRequestStore] = None,
+    now: Optional[dt.datetime] = None,
+) -> Optional[str]:
+    """Register a pending owner request when Hermes asks for approval in a Telegram private chat.
+
+    The single hook for the approval prompt send path (see ``gateway/run_turn_runner.py``
+    ``_render_approval_sync``). No-op unless the flag is on, the platform is Telegram and the chat is
+    a private one. Returns the new ``request_id`` or ``None``. Never raises.
+    """
+    try:
+        if not config.enabled or str(platform).lower() != "telegram":
+            return None
+        if str(chat_type).lower() not in ("dm", "private") or not str(chat_id or "").strip():
+            return None
+        request = PendingOwnerRequest(
+            request_id="req-" + uuid.uuid4().hex[:16],
+            channel="telegram",
+            chat_id=str(chat_id),
+            asked_at=(now or _utcnow()).isoformat(),
+            target=str(target or "hermes-exec"),
+            step=str(step or "exec-approval"),
+            question=str(question or ""),
+            asked_by=asked_by or config.taken_by or "hermes-local",
+            issue_id=str(issue_id or ""),
+            hard_line="hard-line" if str(risk) == "hard_line" else None,
+        )
+        (store or _DEFAULT_PENDING_STORE).register(request)
+        return request.request_id
+    except Exception as exc:
+        logger.warning("Owner approval pending registration failed (err=%s)", type(exc).__name__)
+        return None
+
+
+_YES_NO_RE = re.compile(
+    r"^\s*(yes|yeah|yep|yup|y|ok|okay|sure|approve|approved|go ahead|do it|confirm|confirmed|"
+    r"no|nope|nah|n|deny|denied|reject|cancel|stop|don't|dont|do not)\b",
+    re.IGNORECASE,
+)
+
+
+def looks_like_yes_no(text: Any) -> bool:
+    """Cheap, conservative check that a message is an affirmative or negative answer."""
+    if not isinstance(text, str):
+        return False
+    t = text.strip()
+    return bool(t) and len(t) <= 400 and bool(_YES_NO_RE.match(t))
 
 
 # ---------------------------------------------------------------------------
@@ -629,7 +756,7 @@ def _should_reply_in_chat(
 # ---------------------------------------------------------------------------
 
 
-def handle_telegram_update(
+def _handle_telegram_update_inner(
     raw_update: Any,
     pending: PendingOwnerRequest,
     *,
@@ -740,3 +867,59 @@ def handle_telegram_update(
         record=record,
         reply_text=f"Approval recorded ({rec_id}) for {pending.target} / {pending.step}.",
     )
+
+
+def handle_telegram_update(raw_update: Any, pending: PendingOwnerRequest, **kwargs: Any) -> IntakeOutcome:
+    """Fail-closed wrapper: any unexpected error (corrupt store, ``ar.Refused``, OSError) becomes
+    ``unavailable``; only the error type is logged, never its text; nothing is approved."""
+    try:
+        return _handle_telegram_update_inner(raw_update, pending, **kwargs)
+    except Exception as exc:
+        logger.warning("Owner approval intake unavailable (code=unexpected-error, err=%s)", type(exc).__name__)
+        return IntakeOutcome(status="unavailable", code="unexpected-error")
+
+
+def handle_chat_update(
+    raw_update: Any,
+    store: PendingRequestStore,
+    *,
+    config: OwnerIntakeConfig,
+    **kwargs: Any,
+) -> Optional[IntakeOutcome]:
+    """Pick the pending request for a raw update and process it.
+
+    Returns ``None`` when the message is not ours to take (nothing pending, or it neither replies to
+    a pending request nor looks like a yes/no); it then goes on to the agent as normal. With several
+    pending requests and no matching reply-to, a yes/no is declined as ``ambiguous-pending``.
+    """
+    try:
+        chat_id = extract_chat_id(raw_update)
+        reply_to = extract_reply_to_message_id(raw_update)
+        sel = store.select_for_chat("telegram", chat_id, reply_to_message_id=reply_to)
+        if sel.pending is None and not sel.ambiguous:
+            return None
+        msg, _ = _unwrap_raw_telegram_message(raw_update)
+        text = _get_field(msg, "text")
+        replies_to_pending = bool(reply_to) and sel.pending is not None and reply_to in (
+            sel.pending.ask_message_id,
+            sel.pending.request_id,
+        )
+        if not replies_to_pending and not looks_like_yes_no(text):
+            return None
+        if sel.ambiguous:
+            logger.info("Owner approval intake declined (code=ambiguous-pending)")
+            return IntakeOutcome(
+                status="declined",
+                code="ambiguous-pending",
+                reply_text=(
+                    "Several approval requests are pending. Reply directly to the one you mean "
+                    "so I can record the right approval."
+                ),
+            )
+        outcome = handle_telegram_update(raw_update, sel.pending, config=config, **kwargs)
+        if outcome.status == "accepted":
+            store.clear(sel.pending.request_id)
+        return outcome
+    except Exception as exc:
+        logger.warning("Owner approval intake unavailable (code=unexpected-error, err=%s)", type(exc).__name__)
+        return IntakeOutcome(status="unavailable", code="unexpected-error")

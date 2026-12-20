@@ -3979,6 +3979,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # After native routes: Relay bootstrap shims feature-detect on this key and must
             # no-op rather than shadow the native session-control handlers.
             self._app["api_server_adapter"] = self
+            from gateway.platforms.api_server_outbound_guard import install_outbound_guard
+            install_outbound_guard(self._app)  # patient/secret filter on every JSON body and SSE frame
             if self.gateway_runner is not None:
                 self._app["gateway_runner"] = self.gateway_runner
             self._track_background_task(asyncio.create_task(self._sweep_orphaned_runs()))

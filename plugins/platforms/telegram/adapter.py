@@ -2,6 +2,7 @@
 """Telegram platform adapter (python-telegram-bot): inbound messages/media/commands, outbound replies."""
 
 import asyncio
+import copy
 import contextlib
 import dataclasses
 import hashlib
@@ -20,6 +21,7 @@ from hermes_cli import setup_platforms
 logger = logging.getLogger(__name__)
 
 from agent.deadline import run_bounded_async
+from agent.outbound_guard import guard_text as _outbound_guard_text
 from agent.ssl_verify import platform_ssl_context
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal,
@@ -515,6 +517,39 @@ class _PollingStallError(RuntimeError):
     restarting the same Updater cannot heal a wedged long-poll consumer whose stop() did not quiesce (#113618).
     """
 
+
+
+def _guard_media_captions(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Shared outbound guard for native media: a ``caption`` kwarg and each ``media`` item's caption
+    (send_photo/document/video/audio/voice/animation/media_group). Returns a copy; a changed caption
+    drops its parse mode/entities (the masking notice is not valid MarkdownV2). Fails closed."""
+    out = dict(kwargs)
+    cap = out.get("caption")
+    if isinstance(cap, str) and cap:
+        safe = _outbound_guard_text(cap, "telegram.media_caption")
+        if safe != cap:
+            out["caption"] = safe
+            out.pop("parse_mode", None)
+            out.pop("caption_entities", None)
+    media = out.get("media")
+    if isinstance(media, (list, tuple)):
+        guarded = []
+        for item in media:
+            icap = getattr(item, "caption", None)
+            if isinstance(icap, str) and icap:
+                safe = _outbound_guard_text(icap, "telegram.media_group_caption")
+                if safe != icap:
+                    item = copy.copy(item)
+                    unfrozen = getattr(item, "_unfrozen", None)
+                    with (unfrozen() if unfrozen else contextlib.nullcontext()):
+                        item.caption = safe
+                        if hasattr(item, "parse_mode"):
+                            item.parse_mode = None
+                        if hasattr(item, "caption_entities"):
+                            item.caption_entities = ()
+            guarded.append(item)
+        out["media"] = guarded
+    return out
 
 class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
@@ -1184,6 +1219,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         ``send()`` so a file upload cannot land between two chunks of the text it accompanies."""
         async with self._chat_send_lock(send_kwargs.get("chat_id")):
             try:
+                send_kwargs = _guard_media_captions(send_kwargs)  # every native media send, captions included
                 return await _await_with_thread_deadline(
                     send_fn(**send_kwargs), timeout=_MEDIA_SEND_DEADLINE, label="telegram-media-send", dump_on_blocked_loop=False)
             except Exception as send_err:
@@ -1194,7 +1230,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
                     self.name, media_label, _redact_telegram_error_text(send_err))
                 if reset_media is not None:
                     reset_media()
-                retry_kwargs = dict(send_kwargs)
+                retry_kwargs = _guard_media_captions(dict(send_kwargs))  # the retry is guarded on its own
                 retry_kwargs["reply_to_message_id"] = None
                 retry_kwargs.pop("message_thread_id", None)
                 retry_kwargs.pop("direct_messages_topic_id", None)
@@ -3481,6 +3517,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
 
     async def _send_chunk_markdown_or_plain(self, chunk: str, send_kwargs: dict[str, Any]):
         """MarkdownV2 first; on a parse/markdown rejection resend as stripped plain text."""
+        chunk = _outbound_guard_text(chunk, "telegram.chunk")  # every attempt, retries included
         try:
             return await _await_with_thread_deadline(
                 self._bot.send_message(text=chunk, parse_mode=ParseMode.MARKDOWN_V2, **send_kwargs),
@@ -3639,6 +3676,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send a message to a Telegram chat."""
+        content = _outbound_guard_text(content, "telegram.send")
         if not self._bot:
             live = self._replacement_telegram_adapter()
             if live is not None:
@@ -3819,6 +3857,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
 
     async def _edit_text(self, chat_id: str, message_id: str, text: str, parse_mode: Any = None) -> None:
         """``editMessageText`` with normalized ids; ``parse_mode=None`` sends plain text."""
+        text = _outbound_guard_text(text, "telegram.edit")
         kwargs: dict[str, Any] = {"chat_id": normalize_telegram_chat_id(chat_id), "message_id": int(message_id), "text": text}
         if parse_mode is not None:
             kwargs["parse_mode"] = parse_mode
@@ -3845,6 +3884,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         Telegram caps a message at 4096 UTF-16 codeunits. Streaming replies that outgrow it must NOT be truncated
         silently nor fail (the consumer would re-send a duplicate): edit with the first chunk, send the rest as
         continuations, and return the final chunk's id as the next edit target."""
+        content = _outbound_guard_text(content, "telegram.edit_message")
         if not self._bot:
             return SendResult(success=False, error="Not connected")
         # Shared per-chat budget (#116312): an interim (preview) edit is SKIPPED when the slot is busy —
@@ -3984,6 +4024,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         """Send one continuation chunk (MarkdownV2 then plain on finalize; raw when streaming); drops the
         reply anchor once on 'reply message not found'. Returns the sent message or None."""
         base = {**self._link_preview_kwargs(), **self._notification_kwargs(metadata)}
+        chunk = _outbound_guard_text(chunk, "telegram.overflow")
         for use_markdown in (True, False) if finalize else (False,):
             try:
                 if use_markdown:
@@ -4093,6 +4134,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
     async def send_draft(self, chat_id: str, draft_id: int, content: str, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Stream a partial message via ``sendRichMessageDraft`` (when rich is enabled and supported) else
         ``sendMessageDraft``; reusing ``draft_id`` animates the preview. The caller sends the final text."""
+        content = _outbound_guard_text(content, "telegram.draft")
         if not self._bot:
             return SendResult(success=False, error="not_connected")
         # Rich draft fast-path; any failure degrades to the plain draft below. Drafts have no message_id.
@@ -4143,6 +4185,8 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         """
         if not self._bot:
             raise RuntimeError("Not connected")
+        if isinstance(kwargs.get("text"), str):
+            kwargs["text"] = _outbound_guard_text(kwargs["text"], "telegram.control")
         message_thread_id = kwargs.get("message_thread_id")
         try:
             return await _await_with_thread_deadline(

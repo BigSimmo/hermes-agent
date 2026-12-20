@@ -689,6 +689,8 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     Weixin first (its native helper must not be blocked by unrelated optional imports such as
     lark-oapi), Telegram (chunks itself), plugin standalone media, native chunked, generic text."""
     from gateway.config import Platform
+    from agent.outbound_guard import guard_text
+    message = guard_text(message, path="send_message")  # one chokepoint before any platform sender
     platform_name = platform.value if hasattr(platform, "value") else str(platform)
     media_files = media_files or []
     if platform_name == "weixin":  # plugin standalone sender only: no other plugin's import can block it

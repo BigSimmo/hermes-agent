@@ -2,6 +2,7 @@
 """Telegram platform adapter (python-telegram-bot): inbound messages/media/commands, outbound replies."""
 
 import asyncio
+import copy
 import contextlib
 import dataclasses
 import hashlib
@@ -516,6 +517,39 @@ class _PollingStallError(RuntimeError):
     restarting the same Updater cannot heal a wedged long-poll consumer whose stop() did not quiesce (#113618).
     """
 
+
+
+def _guard_media_captions(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Shared outbound guard for native media: a ``caption`` kwarg and each ``media`` item's caption
+    (send_photo/document/video/audio/voice/animation/media_group). Returns a copy; a changed caption
+    drops its parse mode/entities (the masking notice is not valid MarkdownV2). Fails closed."""
+    out = dict(kwargs)
+    cap = out.get("caption")
+    if isinstance(cap, str) and cap:
+        safe = _outbound_guard_text(cap, "telegram.media_caption")
+        if safe != cap:
+            out["caption"] = safe
+            out.pop("parse_mode", None)
+            out.pop("caption_entities", None)
+    media = out.get("media")
+    if isinstance(media, (list, tuple)):
+        guarded = []
+        for item in media:
+            icap = getattr(item, "caption", None)
+            if isinstance(icap, str) and icap:
+                safe = _outbound_guard_text(icap, "telegram.media_group_caption")
+                if safe != icap:
+                    item = copy.copy(item)
+                    unfrozen = getattr(item, "_unfrozen", None)
+                    with (unfrozen() if unfrozen else contextlib.nullcontext()):
+                        item.caption = safe
+                        if hasattr(item, "parse_mode"):
+                            item.parse_mode = None
+                        if hasattr(item, "caption_entities"):
+                            item.caption_entities = ()
+            guarded.append(item)
+        out["media"] = guarded
+    return out
 
 class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
@@ -1185,6 +1219,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         ``send()`` so a file upload cannot land between two chunks of the text it accompanies."""
         async with self._chat_send_lock(send_kwargs.get("chat_id")):
             try:
+                send_kwargs = _guard_media_captions(send_kwargs)  # every native media send, captions included
                 return await _await_with_thread_deadline(
                     send_fn(**send_kwargs), timeout=_MEDIA_SEND_DEADLINE, label="telegram-media-send", dump_on_blocked_loop=False)
             except Exception as send_err:
@@ -1195,7 +1230,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
                     self.name, media_label, _redact_telegram_error_text(send_err))
                 if reset_media is not None:
                     reset_media()
-                retry_kwargs = dict(send_kwargs)
+                retry_kwargs = _guard_media_captions(dict(send_kwargs))  # the retry is guarded on its own
                 retry_kwargs["reply_to_message_id"] = None
                 retry_kwargs.pop("message_thread_id", None)
                 retry_kwargs.pop("direct_messages_topic_id", None)

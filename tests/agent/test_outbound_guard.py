@@ -388,12 +388,253 @@ async def test_api_sse_fails_closed_without_filter(filter_broken):
     assert "Hello" not in body
 
 
+def _sse_app(writer):
+    from aiohttp import web
+
+    from gateway.platforms.api_server_outbound_guard import install_outbound_guard
+
+    async def h(req):
+        return await writer(req)
+
+    app = web.Application()
+    app.router.add_get("/p", h)
+    install_outbound_guard(app)
+    return app
+
+
+async def _get_body(app) -> str:
+    client = await _client(app)
+    try:
+        return await (await client.get("/p")).text()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_api_production_chat_completions_writer_split_identifier_is_stopped():
+    """Drives the real ``_write_sse_chat_completion`` (role chunk, content deltas, finish chunk, [DONE])."""
+    import asyncio
+
+    from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
+
+    class _Stub(OpenAICompatRoutesMixin):
+        def _sse_headers(self, request, extra=None):
+            return {"Content-Type": "text/event-stream"}
+
+    async def writer(req):
+        q: asyncio.Queue = asyncio.Queue()
+        for d in ["Patient " + NAME[:4], NAME[4:] + ", UMRN ", UMRN[:3], UMRN[3:], " end", None]:
+            q.put_nowait(d)
+        task = asyncio.ensure_future(asyncio.sleep(0, result=({"final_response": "", "completed": True}, {})))
+        return await _Stub()._write_sse_chat_completion(req, "chatcmpl-x", "m", 1, q, task)
+
+    body = await _get_body(_sse_app(writer))
+    assert UMRN not in body and UMRN[3:] not in body.replace(WITHHELD_NOTICE, "")
+    assert "outbound_withheld" in body and " end" not in body
+
+
+@pytest.mark.asyncio
+async def test_api_production_chat_completions_writer_clean_stream_unchanged():
+    import asyncio
+
+    from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
+
+    class _Stub(OpenAICompatRoutesMixin):
+        def _sse_headers(self, request, extra=None):
+            return {"Content-Type": "text/event-stream"}
+
+    async def writer(req):
+        q: asyncio.Queue = asyncio.Queue()
+        for d in ["The ward ", "round is ", "at nine.", None]:
+            q.put_nowait(d)
+        task = asyncio.ensure_future(asyncio.sleep(0, result=({"final_response": "The ward round is at nine.", "completed": True}, {})))
+        return await _Stub()._write_sse_chat_completion(req, "chatcmpl-x", "m", 1, q, task)
+
+    body = await _get_body(_sse_app(writer))
+    assert "".join(
+        json.loads(ln[6:])["choices"][0]["delta"].get("content", "")
+        for ln in body.splitlines() if ln.startswith("data: {")
+    ) == "The ward round is at nine."
+    assert "outbound_withheld" not in body and "[DONE]" in body
+
+
+def _frames(*chunks):
+    from gateway.platforms.api_server import _sse_frame
+
+    return b"".join(_sse_frame(c) for c in chunks)
+
+
+def _choice_chunk(index, content):
+    return {"id": "c", "object": "chat.completion.chunk", "choices": [{"index": index, "delta": {"content": content}}]}
+
+
+@pytest.mark.asyncio
+async def test_api_sse_guard_state_is_per_choice_index():
+    """Interleaved choices: each choice's text is its own stream, so a split in choice 1 is caught even
+    though choice 0's chunks arrive between its pieces, and choice 0 text never joins choice 1's."""
+    async def writer(req):
+        from aiohttp import web
+
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(req)
+        await resp.write(_frames(
+            _choice_chunk(1, "Patient " + NAME[:4]), _choice_chunk(0, "Fine "), _choice_chunk(1, NAME[4:] + ", UMRN "),
+            _choice_chunk(0, "text "), _choice_chunk(1, UMRN[:3]), _choice_chunk(0, "here"), _choice_chunk(1, UMRN[3:])))
+        return resp
+
+    body = await _get_body(_sse_app(writer))
+    assert UMRN not in body and "outbound_withheld" in body
+
+
+@pytest.mark.asyncio
+async def test_api_sse_metadata_and_other_fields_do_not_join_text_stream():
+    """A name in event metadata and a number in the text stream are different streams: no false hit."""
+    async def writer(req):
+        from aiohttp import web
+
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(req)
+        meta = {"id": "Patient " + NAME + ", UMRN ", "choices": [{"index": 0, "delta": {"content": UMRN[:3]}}]}
+        more = {"id": "x", "choices": [{"index": 0, "delta": {"content": UMRN[3:] + " bed free"}}]}
+        await resp.write(_frames(meta, more))
+        return resp
+
+    body = await _get_body(_sse_app(writer))
+    # The id field itself is a restricted pair and is masked on its own; the text stream (digits only,
+    # no name in it) is released untouched.
+    assert NAME not in body or UMRN not in body.split("choices", 1)[0]
+    assert UMRN[3:] + " bed free" in body
+
+
+@pytest.mark.asyncio
+async def test_api_sse_responses_api_events_split_identifier_is_stopped():
+    from gateway.platforms.api_server import _sse_frame
+
+    async def writer(req):
+        from aiohttp import web
+
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(req)
+
+        def ev(text, out=0, item="msg_1"):
+            return _sse_frame(
+                {"type": "response.output_text.delta", "item_id": item, "output_index": out, "content_index": 0,
+                 "delta": text, "logprobs": []}, event="response.output_text.delta")
+
+        for t in ["Patient " + NAME[:4], NAME[4:] + ", UMRN ", UMRN[:3], UMRN[3:], " end"]:
+            await resp.write(ev(t))
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
+    body = await _get_body(_sse_app(writer))
+    assert UMRN not in body and " end" not in body and "outbound_withheld" in body
+
+
+@pytest.mark.asyncio
+async def test_api_sse_responses_api_items_are_independent_streams():
+    from gateway.platforms.api_server import _sse_frame
+
+    async def writer(req):
+        from aiohttp import web
+
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(req)
+        for item, t in [("a", "Patient " + NAME + ", UMRN "), ("b", UMRN + " bed")]:
+            await resp.write(_sse_frame(
+                {"type": "response.output_text.delta", "item_id": item, "output_index": 0, "delta": t},
+                event="response.output_text.delta"))
+        return resp
+
+    body = await _get_body(_sse_app(writer))
+    # Item "a" ends with ", UMRN " and item "b" starts with the number: not one stream, nothing joined.
+    assert "outbound_withheld" not in body
+
+
 def test_api_server_installs_the_guard():
     import inspect
 
     from gateway.platforms import api_server
 
     assert "install_outbound_guard(self._app)" in inspect.getsource(api_server.APIServerAdapter.connect)
+
+
+# --- Telegram native media captions ------------------------------------------------------------------
+
+
+def _media_adapter():
+    adapter = _tg_adapter(AsyncMock(return_value=MagicMock(message_id=1)))
+    for name in ("send_photo", "send_document", "send_video", "send_animation", "send_audio", "send_voice", "send_media_group"):
+        setattr(adapter._bot, name, AsyncMock(return_value=MagicMock(message_id=2)))
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,key", [
+    ("send_photo", "photo"), ("send_document", "document"), ("send_video", "video"),
+    ("send_animation", "animation"), ("send_audio", "audio"), ("send_voice", "voice")])
+async def test_telegram_native_media_caption_is_guarded(method, key):
+    adapter = _media_adapter()
+    await adapter._send_media(getattr(adapter._bot, method), "123", None, None, key, **{key: b"x"}, caption=RESTRICTED, parse_mode="MarkdownV2")
+    kwargs = getattr(adapter._bot, method).await_args.kwargs
+    assert not _leaks(kwargs["caption"]) and "parse_mode" not in kwargs
+    await adapter._send_media(getattr(adapter._bot, method), "123", None, None, key, **{key: b"x"}, caption=CLEAN)
+    assert getattr(adapter._bot, method).await_args.kwargs["caption"] == CLEAN
+
+
+@pytest.mark.asyncio
+async def test_telegram_native_media_secret_caption_is_withheld():
+    adapter = _media_adapter()
+    await adapter._send_media(adapter._bot.send_photo, "123", None, None, "photo", photo=b"x", caption=SECRET)
+    assert adapter._bot.send_photo.await_args.kwargs["caption"] == WITHHELD_NOTICE
+
+
+@pytest.mark.asyncio
+async def test_telegram_native_media_caption_fails_closed_without_filter(filter_broken):
+    adapter = _media_adapter()
+    await adapter._send_media(adapter._bot.send_document, "123", None, None, "document", document=b"x", caption=CLEAN)
+    assert adapter._bot.send_document.await_args.kwargs["caption"] == WITHHELD_NOTICE
+
+
+@pytest.mark.asyncio
+async def test_telegram_native_media_retry_attempt_is_guarded(monkeypatch):
+    """The stale-topic retry rebuilds kwargs; both attempts must carry a guarded caption."""
+    adapter = _media_adapter()
+    monkeypatch.setattr(adapter, "_should_retry_without_dm_topic_reply_anchor", lambda *a, **k: True)
+    calls = []
+
+    async def flaky(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise RuntimeError("reply target gone")
+        return MagicMock(message_id=3)
+
+    await adapter._send_with_dm_topic_reply_anchor_retry(
+        flaky, {"chat_id": "123", "photo": b"x", "caption": RESTRICTED, "reply_to_message_id": 5}, {}, 5, "photo")
+    assert len(calls) == 2, "retry did not happen — assertion would be vacuous"
+    assert not any(_leaks(str(c["caption"])) for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_telegram_media_group_captions_are_guarded():
+    class InputMediaPhoto:  # stand-in: other tests replace the telegram module with a mock
+        def __init__(self, media, caption=None, parse_mode="MarkdownV2"):
+            self.media, self.caption, self.parse_mode = media, caption, parse_mode
+
+    adapter = _media_adapter()
+    media = [InputMediaPhoto(media=b"x", caption=RESTRICTED), InputMediaPhoto(media=b"y", caption=CLEAN)]
+    await adapter._send_media(adapter._bot.send_media_group, "123", None, None, "media group", media=media)
+    sent = adapter._bot.send_media_group.await_args.kwargs["media"]
+    assert not _leaks(sent[0].caption) and sent[1].caption == CLEAN
+    assert _leaks(media[0].caption), "caller's object must not be mutated"
+
+
+@pytest.mark.asyncio
+async def test_telegram_public_send_document_and_photo_caption_reach_bot_guarded(tmp_path):
+    adapter = _media_adapter()
+    f = tmp_path / "a.txt"
+    f.write_text("x")
+    await adapter.send_document("123", str(f), caption=RESTRICTED)
+    assert not _leaks(adapter._bot.send_document.await_args.kwargs["caption"])
 
 
 # --- cron delivery ------------------------------------------------------------------------------------

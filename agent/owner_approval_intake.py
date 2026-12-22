@@ -980,6 +980,12 @@ def handle_chat_update(
             # Bare ok/yes/sure without a direct reply link is normal chat (neither yes nor no).
             return None
         if sel.ambiguous:
+            unlinked_cond_or_q = isinstance(text, str) and (
+                "?" in text
+                or bool(re.search(r"\b(?:but|if|once|when|not|don'?t|won'?t|can'?t|which|whether)\b", text, re.IGNORECASE))
+            )
+            if unlinked_cond_or_q:
+                return None
             candidates = [
                 req
                 for req in store.list_pending()
@@ -993,14 +999,12 @@ def handle_chat_update(
                 return outcome
             if not is_bare_yes_no(text) and not (
                 isinstance(text, str)
-                and "?" not in text
                 and re.match(
                     r"^\s*(?:i\s+approve|yes,?\s+go\s+ahead|yes,?\s+no\s+need\s+to\s+ask(?:\s+me)?\s+again"
                     r"|please\s+(?:merge|approve|go\s+ahead|proceed))\b",
                     text.strip(),
                     re.IGNORECASE,
                 )
-                and not re.search(r"\b(?:but|if|once|when|not|don'?t|won'?t|can'?t|which)\b", text, re.IGNORECASE)
             ):
                 return None
             logger.info("Owner approval intake declined (code=ambiguous-pending)")

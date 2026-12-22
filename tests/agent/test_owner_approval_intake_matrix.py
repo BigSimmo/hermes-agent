@@ -206,3 +206,30 @@ def test_two_waiting_requests_refuse_unlinked_i_approve(env):
     outcome = oai.handle_chat_update(upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
     assert outcome is not None and outcome.status == "declined" and outcome.code == "ambiguous-pending"
     assert len(store.list_pending()) == 2
+
+
+def test_two_waiting_requests_conditional_naming_passes_through_to_agent(env):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    for rid, mid, target in (("req1", "40", "pr-12"), ("req2", "41", "other-svc")):
+        store.register(
+            oai.PendingOwnerRequest(
+                request_id=rid,
+                channel="telegram",
+                chat_id=env.owner,
+                asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(),
+                target=target,
+                step="merge",
+                question=f"Approve {target}?",
+                asked_by="hermes-local",
+                issue_id="JOSA-9999",
+                ask_message_id=mid,
+            )
+        )
+    upd = _tg_msg(
+        "yes, but first tell me whether PR 12 is ready",
+        owner=env.owner,
+        msg_id=11,
+        date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()),
+    )
+    assert oai.handle_chat_update(upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW) is None
+    assert len(store.list_pending()) == 2

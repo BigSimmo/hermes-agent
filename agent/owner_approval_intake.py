@@ -313,7 +313,7 @@ def _match_words(text: str) -> set[str]:
     return base | {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text or "")}
 
 
-def _names_request(text: Any, req: PendingOwnerRequest) -> bool:
+def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool = True) -> bool:
     if not isinstance(text, str):
         return False
     said_prs = {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text)}
@@ -321,7 +321,8 @@ def _names_request(text: Any, req: PendingOwnerRequest) -> bool:
     if said_prs and not (said_prs & target_prs):
         return False
     said = _match_words(text)
-    for whole in (req.target, req.step):
+    wholes = (req.target, req.step) if allow_step_only else (req.target,)
+    for whole in wholes:
         parts = _match_words(whole)
         if parts and parts <= said:
             return True
@@ -982,7 +983,7 @@ def handle_chat_update(
             candidates = [
                 req
                 for req in store.list_pending()
-                if req.channel == "telegram" and req.chat_id == chat_id and _names_request(text, req)
+                if req.channel == "telegram" and req.chat_id == chat_id and _names_request(text, req, allow_step_only=False)
             ]
             if len(candidates) == 1:
                 chosen = candidates[0]

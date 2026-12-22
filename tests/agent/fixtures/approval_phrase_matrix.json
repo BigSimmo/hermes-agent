@@ -57,6 +57,10 @@
     {"id": "refuse-before-request", "text": "yes, go ahead", "reply_to": "req1", "sent_offset_s": -180, "expect": "refuse", "code_group": "before"},
     {"id": "refuse-expired-request", "text": "yes, go ahead", "reply_to": "req1", "expired": true, "expect": "refuse", "code_group": "expired"},
     {"id": "refuse-reply-mismatch", "text": "yes, go ahead", "reply_to": "req-other", "expect": "refuse", "code_group": "reply_mismatch"},
-    {"id": "refuse-changed-request-digest", "text": "please merge PR 12", "reply_to": "req1", "action_digest": "sha256:old", "expected_digest": "sha256:new", "expect": "refuse", "code_group": "changed"}
+    {"id": "refuse-changed-request-digest", "text": "please merge PR 12", "reply_to": "req1", "action_digest": "sha256:old", "expected_digest": "sha256:new", "expect": "refuse", "code_group": "changed"},
+    {"id": "accept-do-it-reply", "text": "do it", "reply_to": "req1", "expect": "accept", "risk": "low"},
+    {"id": "accept-do-it-now-reply", "text": "do it now", "reply_to": "req1", "expect": "accept", "risk": "low"},
+    {"id": "refuse-do-question", "text": "do you want me to merge", "reply_to": "req1", "expect": "refuse", "code_group": "not_affirmative"},
+    {"id": "refuse-two-pending-generic-step", "text": "please merge it", "reply_to": "", "pending_count": 2, "expect": "refuse", "code_group": "ambiguous"}
   ]
 }

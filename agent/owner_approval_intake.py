@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import sys
+import unicodedata
 import uuid
 import threading
 import urllib.error
@@ -342,9 +343,29 @@ _YES_NO_RE = re.compile(
 )
 _BARE_AFFIRMATIVE_RE = re.compile(r"^\s*(?:yes|yep|yeah|y|ok|okay|sure)[.!]?\s*$", re.IGNORECASE)
 _PR_NUM_RE = re.compile(r"\bpr[\s#-]*(\d+)\b", re.IGNORECASE)
-_REPO_PR_RE = re.compile(r"(?<![A-Za-z0-9._/-])(?:([A-Za-z0-9._-]+)/)?([A-Za-z0-9._-]+)#(\d+)\b", re.IGNORECASE)
-# Keep identical to PR_URL_RE in ai-rules channel_approval.py (autolink/trailing delimiters included).
-_PR_URL_RE = re.compile(r"""https?://(?:www\.)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/(\d+)(?=[/?#.,;)>\]\}!:"'`\s]|$)""", re.IGNORECASE)
+# Fail-closed PR reference parsing (mirrors ai-rules channel_approval.py): anything PR-, repo- or link-shaped
+# is either parsed exactly and compared with req.target, or makes the reply ambiguous (refused).
+_LINK_RE = re.compile(r"""(?:[a-z][a-z0-9+.-]*://|www\.|(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}/)[^\s<>()\[\]{}"'`|,]*""", re.IGNORECASE)
+_PR_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/(?:pull|issues)/(\d+)"
+    r"(?:[/?#][A-Za-z0-9._/?#=&+-]*)?",
+    re.IGNORECASE,
+)
+_REPO_PR_RE = re.compile(r"(?<![A-Za-z0-9._/#-])(?:([A-Za-z0-9._-]+)/)?([A-Za-z0-9._-]+)#(\d+)(?![A-Za-z0-9_])", re.IGNORECASE)
+_PR_WORD = r"(?:prs?|pull[\s-]*requests?|pulls?|issues?)"
+_KEYWORD_PR_RE = re.compile(
+    rf"(?:\b{_PR_WORD}(?![A-Za-z])[\s#:.-]*(?:(?:number|num|no\.?)[\s#]*)?|#)\d+(?![A-Za-z0-9_])"
+    r"(?:\s*(?:,|/|&|\+|\band\b|\bor\b)\s*#?\d+(?![A-Za-z0-9_]))*",
+    re.IGNORECASE,
+)
+_SLASH_RE = re.compile(r"(?<![A-Za-z0-9._/-])[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+")
+_REPO_NAME_BEFORE_RE = re.compile(rf"(?<![A-Za-z0-9._/-])([A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+)[\s:]+(?=#\d|{_PR_WORD}(?![A-Za-z]))", re.IGNORECASE)
+_VAGUE_PR_RE = re.compile(
+    rf"\b(?:other|another|different|next|previous|second)\s+{_PR_WORD}\b|\b{_PR_WORD}\s+(?:number\s+)?"
+    r"(?:zero|one\b(?!\s+(?:is|now))|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\b",
+    re.IGNORECASE,
+)
 _NAME_FILLER = frozenset(
     "please confirm confirmed this that these those want wants should would could with from your have "
     "will okay sure approve approved approval about into them then than there here what which when ahead proceed "
@@ -358,45 +379,72 @@ def _match_words(text: str) -> set[str]:
     return base | {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text or "")}
 
 
-def _pr_refs(text: str) -> list[tuple[Optional[str], Optional[str], str]]:
-    refs: list[tuple[Optional[str], Optional[str], str]] = []
-    for m in _REPO_PR_RE.finditer(text or ""):
-        repo = m.group(2).lower()
-        if repo == "pr" and m.group(1) is None:
-            continue
-        owner = m.group(1).lower() if m.group(1) else None
-        refs.append((owner, repo, m.group(3)))
-    for m in _PR_URL_RE.finditer(text or ""):
-        refs.append((m.group(1).lower(), m.group(2).lower(), m.group(3)))
-    for m in _PR_NUM_RE.finditer(text or ""):
-        refs.append((None, None, m.group(1)))
-    return refs
+def _clean_ref_text(text: str) -> str:
+    """Compatibility forms folded; invisible characters and markdown escapes/emphasis removed."""
+    t = unicodedata.normalize("NFKC", text or "")
+    t = "".join(c for c in t if unicodedata.category(c) != "Cf")
+    return re.sub(r"\\(?=[#/_*.-])|\*+|~~|`", "", t)
+
+
+def _pr_refs(text: str) -> tuple[list[tuple[Optional[str], Optional[str], int]], str, bool]:
+    """(references as (owner, repo, number), the text left once they are cut out, ambiguous)."""
+    refs: list[tuple[Optional[str], Optional[str], int]] = []
+    ambiguous = False
+
+    def link(m: re.Match[str]) -> str:
+        nonlocal ambiguous
+        url = _PR_URL_RE.fullmatch(m.group(0).rstrip(".;:!?_"))
+        if url:
+            refs.append((url.group(1).lower(), url.group(2).lower(), int(url.group(3))))
+        else:
+            ambiguous = True
+        return " "
+
+    def qualified(m: re.Match[str]) -> str:
+        owner, repo = m.group(1), m.group(2).lower()
+        if owner is None and re.fullmatch(_PR_WORD, repo):
+            return m.group(0)
+        refs.append((owner.lower() if owner else None, repo, int(m.group(3))))
+        return " "
+
+    def numbered(m: re.Match[str]) -> str:
+        refs.extend((None, None, int(n)) for n in re.findall(r"\d+", m.group(0)))
+        return " "
+
+    rest = _LINK_RE.sub(link, _clean_ref_text(text))
+    rest = _REPO_PR_RE.sub(qualified, rest)
+    ambiguous = ambiguous or bool(_VAGUE_PR_RE.search(rest))
+    rest = _KEYWORD_PR_RE.sub(numbered, rest)
+    ambiguous = ambiguous or bool(re.search(rf"(?:\b{_PR_WORD}(?![A-Za-z])[\s#:.-]*|#)\d", rest, re.IGNORECASE))
+    return refs, rest, ambiguous
 
 
 def _explicit_target_conflict(text: Any, req: PendingOwnerRequest) -> bool:
     if not isinstance(text, str):
         return False
-    said = _pr_refs(text)
-    if not said:
-        return False
-    known = _pr_refs(req.target)
+    said, rest, ambiguous = _pr_refs(text)
+    if ambiguous:
+        return True
+    known = _pr_refs(req.target)[0]
     for s_owner, s_repo, s_num in said:
-        matched = False
-        for k_owner, k_repo, k_num in known:
-            if s_num != k_num:
-                continue
-            if s_repo is None:
-                matched = True
-                break
-            if k_repo is None or s_repo != k_repo:
-                continue
-            if s_owner is not None and (k_owner is None or s_owner != k_owner):
-                continue
-            matched = True
-            break
-        if not matched:
+        if not any(
+            s_num == k_num
+            and (s_repo is None or s_repo == k_repo)
+            and (s_owner is None or s_owner == k_owner)
+            for k_owner, k_repo, k_num in known
+        ):
             return True
-    return False
+    if not said and not known:
+        return False
+    repos = {f"{o}/{r}" for o, r, _ in known if o and r}
+    if any(m.group(0).rstrip(".").lower() not in repos for m in _SLASH_RE.finditer(rest)):
+        return True
+    names = {r for _, r, _ in known if r}
+    if any(m.group(1).lower() not in names for m in _REPO_NAME_BEFORE_RE.finditer(_clean_ref_text(text))):
+        return True
+    allowed = {k_num for _, _, k_num in known}
+    allowed.update(int(n) for n in re.findall(r"\d+", getattr(req, "step", "") or ""))
+    return bool(known) and any(int(n) not in allowed for n in re.findall(r"\d+", rest))
 
 
 def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool = True) -> bool:

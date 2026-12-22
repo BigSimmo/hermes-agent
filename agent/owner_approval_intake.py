@@ -342,6 +342,7 @@ _YES_NO_RE = re.compile(
 )
 _BARE_AFFIRMATIVE_RE = re.compile(r"^\s*(?:yes|yep|yeah|y|ok|okay|sure)[.!]?\s*$", re.IGNORECASE)
 _PR_NUM_RE = re.compile(r"\bpr[\s#-]*(\d+)\b", re.IGNORECASE)
+_REPO_PR_RE = re.compile(r"(?<![A-Za-z0-9._/-])(?:([A-Za-z0-9._-]+)/)?([A-Za-z0-9._-]+)#(\d+)\b", re.IGNORECASE)
 _NAME_FILLER = frozenset(
     "please confirm confirmed this that these those want wants should would could with from your have "
     "will okay sure approve approved approval about into them then than there here what which when ahead proceed "
@@ -355,14 +356,43 @@ def _match_words(text: str) -> set[str]:
     return base | {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text or "")}
 
 
+def _pr_refs(text: str) -> list[tuple[Optional[str], Optional[str], str]]:
+    refs: list[tuple[Optional[str], Optional[str], str]] = []
+    for m in _REPO_PR_RE.finditer(text or ""):
+        repo = m.group(2).lower()
+        if repo == "pr" and m.group(1) is None:
+            continue
+        owner = m.group(1).lower() if m.group(1) else None
+        refs.append((owner, repo, m.group(3)))
+    for m in _PR_NUM_RE.finditer(text or ""):
+        refs.append((None, None, m.group(1)))
+    return refs
+
+
 def _explicit_target_conflict(text: Any, req: PendingOwnerRequest) -> bool:
     if not isinstance(text, str):
         return False
-    said_prs = {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text)}
-    if not said_prs:
+    said = _pr_refs(text)
+    if not said:
         return False
-    target_prs = {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(f"{req.target} {req.question}")}
-    return not (said_prs <= target_prs)
+    known = _pr_refs(f"{req.target} {req.question}")
+    for s_owner, s_repo, s_num in said:
+        matched = False
+        for k_owner, k_repo, k_num in known:
+            if s_num != k_num:
+                continue
+            if s_repo is None:
+                matched = True
+                break
+            if k_repo is None or s_repo != k_repo:
+                continue
+            if s_owner is not None and (k_owner is None or s_owner != k_owner):
+                continue
+            matched = True
+            break
+        if not matched:
+            return True
+    return False
 
 
 def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool = True) -> bool:
@@ -883,6 +913,8 @@ def _handle_telegram_update_inner(
     hub_sink: Optional[SinkFn] = None,
     now: Optional[dt.datetime] = None,
     pending_count: int = 1,
+    expected_digest: str = "",
+    current_action: Optional[Mapping[str, Any]] = None,
 ) -> IntakeOutcome:
     """Process one RAW Telegram update against a pending owner request via ``channel_approval.take_approval``."""
     if not config.enabled:
@@ -943,7 +975,21 @@ def _handle_telegram_update_inner(
     ca_pending = ca.Pending(**ca_pending_kwargs)
 
     take_params = inspect.signature(ca.take_approval).parameters
-    eff_expected_digest = str(pending.expected_digest or pending.action_digest)
+    if current_action is not None:
+        eff_expected_digest = compute_action_digest(
+            channel=str(current_action.get("channel", pending.channel)),
+            chat_id=str(current_action.get("chat_id", pending.chat_id)),
+            target=str(current_action.get("target", "")),
+            step=str(current_action.get("step", "")),
+            question=str(current_action.get("question", "")),
+            hard_line=current_action.get("hard_line"),
+            command=str(current_action.get("command", "")),
+        )
+    elif expected_digest:
+        eff_expected_digest = str(expected_digest)
+    else:
+        # Never copy pending.action_digest as its own expectation (that turns mismatch detection into a tautology).
+        eff_expected_digest = str(pending.expected_digest or "")
     eff_now = now or _utcnow()
     take_kwargs: dict[str, Any] = dict(
         taken_by=config.taken_by,

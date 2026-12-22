@@ -268,16 +268,27 @@ def test_register_from_approval_prompt_populates_and_verifies_action_digest(env)
         date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()),
         reply_to_msg_id="77",
     )
-    # Tampered action_digest is refused with request-changed before signing.
-    tampered = oai.PendingOwnerRequest(**{**req.__dict__, "expected_digest": oai.compute_action_digest(
-        channel="telegram", chat_id=env.owner, target="pr-12", step="merge",
-        question="Merge PR 12?", command="gh pr merge 99",
-    )})
-    t_store = oai.PendingRequestStore(clock=lambda: NOW)
-    t_store.register(tampered)
-    bad = oai.handle_chat_update(upd, t_store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    # Changed action supplied at intake time is refused with request-changed (even though stored prompt was untouched).
+    changed_action = dict(
+        channel="telegram",
+        chat_id=env.owner,
+        target="pr-12",
+        step="merge",
+        question="Merge PR 12?",
+        hard_line=None,
+        command="gh pr merge 99",
+    )
+    bad = oai.handle_chat_update(
+        upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW, current_action=changed_action
+    )
     assert bad is not None and bad.status == "declined" and bad.code == "request-changed"
-    # Direct reply naming a different PR is refused with target-mismatch.
+    # Missing expected_digest with a stored action_digest fails closed (never falls back to action_digest).
+    no_exp = oai.PendingOwnerRequest(**{**req.__dict__, "expected_digest": ""})
+    ne_store = oai.PendingRequestStore(clock=lambda: NOW)
+    ne_store.register(no_exp)
+    missing_exp = oai.handle_chat_update(upd, ne_store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert missing_exp is not None and missing_exp.status == "declined" and missing_exp.code == "request-changed"
+    # Direct reply naming a different PR (or wrong repo#PR) is refused with target-mismatch.
     wrong_pr = _tg_msg(
         "yes, merge PR 99",
         owner=env.owner,
@@ -287,6 +298,18 @@ def test_register_from_approval_prompt_populates_and_verifies_action_digest(env)
     )
     wrong = oai.handle_chat_update(wrong_pr, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
     assert wrong is not None and wrong.status == "declined" and wrong.code == "target-mismatch"
-    # Untampered registered request is accepted cleanly (works on both ai-rules main and #780).
-    ok = oai.handle_chat_update(upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    wrong_repo = _tg_msg(
+        "yes, merge BigSimmo/other-repo#12",
+        owner=env.owner,
+        msg_id=90,
+        date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()),
+        reply_to_msg_id="77",
+    )
+    wrong_r = oai.handle_chat_update(wrong_repo, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert wrong_r is not None and wrong_r.status == "declined" and wrong_r.code == "target-mismatch"
+    # Matching current_action passed at intake time is accepted cleanly (works on both ai-rules main and #780).
+    matching_action = {**changed_action, "command": "gh pr merge 12"}
+    ok = oai.handle_chat_update(
+        upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW, current_action=matching_action
+    )
     assert ok is not None and ok.status == "accepted"

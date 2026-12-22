@@ -564,3 +564,78 @@ def test_doubtful_reply_is_declined_for_any_request(env, monkeypatch, force_comp
     out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
     assert out is None or out.status == "declined", out
     assert env.sent == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("force_compat", [False, True], ids=["installed", "compat"])
+@pytest.mark.parametrize("linked", [True, False], ids=["linked", "unlinked"])
+@pytest.mark.parametrize(
+    "text,target,step",
+    [
+        ("yes deploy prod-db-backup", "prod-db", "deploy"),
+        ("yes deploy prod\u2011db\u2011backup", "prod-db", "deploy"),
+        ("yes deploy prod-db\u2011backup", "prod-db", "deploy"),
+        ("yes merge PR 12-backup", "pr-12", "merge"),
+        ("approve deploy staging and production", "staging", "deploy"),
+        ("approve deploy staging tomorrow", "staging", "deploy"),
+        ("approve deploy staging \U0001f6d1", "staging", "deploy"),
+        ("yes skip deploy staging", "staging", "deploy"),
+        ("approve merge pr-12 then delete branch", "pr-12", "merge"),
+        ("yes then delete the logs", "hermes-exec", "exec-approval"),
+        ("ok skip it", "hermes-exec", "exec-approval"),
+        ("approve deploy prod-db and prod", "prod", "deploy"),
+        ("approve deploy prod-db and prod", "prod-db", "deploy"),
+    ],
+)
+def test_every_step_needs_a_plain_reply(env, monkeypatch, force_compat, linked, text, target, step):
+    if force_compat:
+        _legacy_dependency(monkeypatch)
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="req-p", channel="telegram", chat_id=env.owner,
+        asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(), target=target, step=step,
+        question=f"{step} {target}?", asked_by="hermes-local", issue_id="JOSA-9999", ask_message_id="77",
+    ))
+    msg = _tg_msg(text, owner=env.owner, msg_id=140, reply_to_msg_id="77" if linked else "",
+                  date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()))
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is None or out.status == "declined", out
+    assert env.sent == []
+
+
+@pytest.mark.parametrize("text", ["yes", "ok", "approve"])
+def test_bare_reply_after_intake_approval_never_resolves_blocked_prompt(env, monkeypatch, text):
+    import asyncio
+
+    import tools.approval as ta
+    from gateway.config import Platform
+    from gateway.run_busy import GatewayBusySessionMixin as Busy
+
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="r1", channel="telegram", chat_id=env.owner, asked_at=NOW.isoformat(),
+        target="pr-12", step="merge", question="Merge PR 12?", asked_by="hermes-local", issue_id="JOSA-9",
+    ))
+    monkeypatch.setattr(oai, "handle_telegram_update", lambda *a, **k: oai.IntakeOutcome(status="accepted"))
+    msg = _tg_msg("approve merge PR 12", owner=env.owner, msg_id=150, date_epoch=int(NOW.timestamp()))
+    assert oai.handle_chat_update(msg, store, config=env.cfg).status == "accepted"
+    assert store.list_pending() == []
+    approved: list[str] = []
+
+    async def approve(event):
+        approved.append(event.text)
+
+    async def no_intake(event, source):
+        return None
+
+    runner = SimpleNamespace(
+        _owner_approval_config=env.cfg, _owner_approval_pending_store=store,
+        _plaintext_approval_words=lambda: {text: ("approve", "")}, _handle_approve_command=approve,
+        _handle_deny_command=approve, _hm_owner_approval_reply=no_intake, _delivery_adapter_for=lambda s: None,
+    )
+    runner._owner_intake_pending = lambda source: Busy._owner_intake_pending(runner, source)
+    monkeypatch.setattr(ta, "has_blocking_approval", lambda key: True)
+    event = SimpleNamespace(allow_gateway_control=True, text=text,
+                            source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id=env.owner))
+    assert asyncio.run(Busy._route_plaintext_approval_while_busy(runner, event, "sk")) is False
+    assert approved == []

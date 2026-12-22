@@ -145,6 +145,7 @@ class PendingRequestStore:
         self._registered: dict[str, dt.datetime] = {}
         self._ttls: dict[str, dt.timedelta] = {}
         self._live: dict[str, Callable[[], Optional[Mapping[str, Any]]]] = {}
+        self._decided: dict[str, dt.datetime] = {}
         self._clock = clock or _utcnow
         self._ttl = ttl
 
@@ -170,6 +171,20 @@ class PendingRequestStore:
             self._ttls.pop(request_id, None)
             self._live.pop(request_id, None)
             return self._requests.pop(request_id, None)
+
+    def decide(self, request_id: str) -> None:
+        """Clear an approved request, remembering its chat for as long as its prompt could still block."""
+        with self._lock:
+            req = self._requests.get(request_id)
+            if req is not None:
+                until = self._registered[request_id] + self._ttls.get(request_id, self._ttl)
+                self._decided[req.chat_id] = max(until, self._decided.get(req.chat_id, until))
+            self.clear(request_id)
+
+    def recently_decided(self, chat_id: str) -> bool:
+        with self._lock:
+            until = self._decided.get(chat_id)
+            return until is not None and self._clock() < until
 
     def current_action(self, request_id: str) -> Optional[Mapping[str, Any]]:
         """The action really waiting now, read from its own source; ``None`` when unknown or gone."""
@@ -522,7 +537,8 @@ _STRICT_FILLER = frozenset(
 def _exact_target_re(target: str) -> re.Pattern[str]:
     """The whole target as typed: never a piece of a longer name such as ``prod-db-backup``."""
     body = r"\s+".join(re.escape(part) for part in target.split())
-    return re.compile(rf"(?<![\w./\\-]){body}(?![\w\\-]|[./]\w)", re.IGNORECASE)
+    # Delimited only by space or ordinary punctuation, so U+2011 and other look-alike joiners never split a name.
+    return re.compile(rf"""(?<![^\s(\[<`'",:;!]){body}(?![./:]\w)(?![^\s,.!?:;)\]>`'"])""", re.IGNORECASE)
 
 
 def _has_doubt(text: str, target: str) -> bool:
@@ -534,8 +550,8 @@ def _has_doubt(text: str, target: str) -> bool:
     return "?" in rest or bool(_QUOTED_RE.search(rest) or _DOUBT_RE.search(rest))
 
 
-def _is_plain_destructive_approval(text: str, req: PendingOwnerRequest) -> bool:
-    """Affirmation, operation and exact target, with nothing else of substance."""
+def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: bool = False) -> bool:
+    """Affirmation, operation and exact target, with nothing else of substance (every step)."""
     rest = _NO_ASK_AGAIN_RE.sub(" ", text or "").lower()
     target = (req.target or "").strip()
     known = {n for _, _, n in _pr_refs(target)[0]}
@@ -543,8 +559,8 @@ def _is_plain_destructive_approval(text: str, req: PendingOwnerRequest) -> bool:
     if named:
         rest = _exact_target_re(target).sub(" ", rest)
     if known and known <= {n for _, _, n in _pr_refs(rest)[0]}:
-        named, rest = True, _pr_refs(rest)[1]
-    if not named:
+        named, rest = True, re.sub(r"<\s*>|\(\s*\)", " ", _pr_refs(rest)[1])
+    if require_target and not named:
         return False
     # The question's own words are allowed only when repeated whole and in order.
     asked = re.findall(r"[a-z0-9]+", _exact_target_re(target).sub(" ", (req.question or "").lower()))
@@ -561,7 +577,7 @@ def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool
     """True only when the words identify this request: its PR number(s), its whole non-generic target,
     or (one request waiting, not a hard line) its specific step. Hard lines also require the requested
     operation outside the target text. Question words never identify."""
-    if not isinstance(text, str) or _explicit_target_conflict(text, req):
+    if not isinstance(text, str) or _explicit_target_conflict(text, req) or not _is_plain_approval(text, req):
         return False
     if req.hard_line and not _names_operation(text, req):
         return False
@@ -1215,12 +1231,14 @@ def _handle_telegram_update_inner(
             raise ca.Declined("hard-line-needs-explicit-words", "a hard line must name the exact operation and target")
         if not direct_reply and not named:
             raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
-        # Both modes: finally, the reply itself must be free of doubt; destructive ones must also be plain.
+        # Both modes: finally, the reply itself must be free of doubt; and be plain.
         step_words = set(re.findall(r"[a-z]+", (pending.step or "").lower()))
         if _has_doubt(ev.text, pending.target or ""):
             raise ca.Declined("not-affirmative", "question, quote, negation, contrast or condition")
-        if (hard_line or step_words & _DESTRUCTIVE_STEPS) and not _is_plain_destructive_approval(ev.text, pending):
-            raise ca.Declined("hard-line-needs-explicit-words", "only the operation and exact target may be named")
+        destructive = bool(hard_line or step_words & _DESTRUCTIVE_STEPS)
+        if not _is_plain_approval(ev.text, pending, require_target=destructive):
+            code = "hard-line-needs-explicit-words" if destructive else "not-affirmative"
+            raise ca.Declined(code, "only the affirmation, operation and exact target may be said")
         record = ca.take_approval(ev, ca_pending, **take_kwargs)
     except ca.Declined as exc:
         # Log ONLY the refusal code — never the owner's words.
@@ -1323,7 +1341,7 @@ def handle_chat_update(
                     **_with_live_action(store, chosen.request_id, kwargs),
                 )
                 if outcome.status == "accepted":
-                    store.clear(chosen.request_id)
+                    store.decide(chosen.request_id)
                 return outcome
             if not is_bare_yes_no(text) and not (
                 isinstance(text, str)
@@ -1349,7 +1367,7 @@ def handle_chat_update(
             **_with_live_action(store, sel.pending.request_id, kwargs),
         )
         if outcome.status == "accepted":
-            store.clear(sel.pending.request_id)
+            store.decide(sel.pending.request_id)
         return outcome
     except Exception as exc:
         logger.warning("Owner approval intake unavailable (code=unexpected-error, err=%s)", type(exc).__name__)

@@ -657,7 +657,7 @@ class GatewayBusySessionMixin:
         return words
 
     def _owner_intake_pending(self, source: Any) -> bool:
-        """True while owner intake is enabled and holds a pending request for this Telegram chat."""
+        """True while owner intake is enabled and holds, or just approved, a request for this chat."""
         if getattr(source, "platform", None) != Platform.TELEGRAM:
             return False
         from agent import owner_approval_intake as oai
@@ -665,8 +665,10 @@ class GatewayBusySessionMixin:
         if not cfg.enabled:
             return False
         store = getattr(self, "_owner_approval_pending_store", None) or oai.get_default_pending_store()
-        selection = store.select_for_chat("telegram", str(getattr(source, "chat_id", "") or ""))
-        return selection.pending is not None or selection.ambiguous
+        chat_id = str(getattr(source, "chat_id", "") or "")
+        selection = store.select_for_chat("telegram", chat_id)
+        # An approval just taken by intake leaves its exec prompt blocked: a later bare "yes" must not resolve it.
+        return selection.pending is not None or selection.ambiguous or store.recently_decided(chat_id)
 
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.

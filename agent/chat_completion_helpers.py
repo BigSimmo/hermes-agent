@@ -2033,7 +2033,7 @@ def _buffer_fallback_notice(agent, notice: str) -> None:
         agent._pending_fallback_notice = [str(pending), notice] if pending else [notice]
 
 
-def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=None) -> bool:
+def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=None, messages=None) -> bool:
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
@@ -2054,6 +2054,21 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
         fb_model = (fb.get("model") or "").strip()
         if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):
             continue
+
+        from agent.memory_patient_filter import (
+            check_messages_for_patient_data,
+            is_minimax_target,
+            minimax_notice_for_reason,
+        )
+        if is_minimax_target(fb_provider, str(fb.get("base_url") or ""), fb_model):
+            # Only the request being recovered; a stored transcript may be a turn stale.
+            active_messages = messages if messages is not None else getattr(agent, "_active_api_messages", None)
+            phi_blocked, phi_reason = check_messages_for_patient_data(active_messages)
+            if phi_blocked:
+                logger.warning("Stopped failover to MiniMax (%s): %s", fb_provider, phi_reason)
+                _buffer_fallback_notice(agent, minimax_notice_for_reason(phi_reason))
+                # The refusal is about this request only; never mark the route unavailable.
+                continue
 
         try:
             from agent.route_binding import bind_route_entry
@@ -2279,6 +2294,10 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
 
     try:
         api_messages = _iteration_summary_api_messages(agent, messages)
+        from agent.memory_patient_filter import minimax_dispatch_block
+        blocked_notice = minimax_dispatch_block(agent, api_messages)
+        if blocked_notice is not None:
+            return blocked_notice
         build_attempt = _SUMMARY_ATTEMPT_BUILDERS.get(agent.api_mode, _chat_summary_attempt)
         attempt = build_attempt(agent, api_messages, summary_api_request_id)
 

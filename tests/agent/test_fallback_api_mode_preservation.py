@@ -16,7 +16,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.minimax_filter_stub import write_clean_filter
+
 from run_agent import AIAgent
+
+
+@pytest.fixture(autouse=True)
+def _clean_patient_filter(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_PATIENT_FILTER", write_clean_filter(tmp_path))
 
 
 def _make_agent(fallback_model=None):
@@ -72,6 +79,7 @@ def _activate(agent, resolved_base_url, resolved_model, build_anthropic=None):
             or (lambda api_key, base_url, timeout=None, **kw: MagicMock()),
         ),
     ]
+    agent._active_api_messages = [{"role": "user", "content": "hello"}]
     with patches[0], patches[1] as mock_rpc, patches[2], patches[3]:
         assert agent._try_activate_fallback() is True
     return mock_rpc

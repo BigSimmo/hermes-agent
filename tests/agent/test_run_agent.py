@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from tests.minimax_filter_stub import write_clean_filter
 from agent.codex_responses_adapter import _normalize_codex_response
 
 import run_agent
@@ -2610,7 +2611,8 @@ class TestHandleMaxIterations:
         complete_logical.assert_called_once()
         assert complete_logical.call_args.kwargs == {"outcome": "failed"}
 
-    def test_summary_skips_reasoning_for_unsupported_openrouter_model(self, agent):
+    def test_summary_skips_reasoning_for_unsupported_openrouter_model(self, agent, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_PATIENT_FILTER", write_clean_filter(tmp_path))
         agent.base_url = "https://openrouter.ai/api/v1"
         agent.model = "minimax/minimax-m2.5"
         resp = _mock_response(content="Summary")

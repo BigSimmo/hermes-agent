@@ -110,6 +110,10 @@ def test_bare_yes_without_reply_is_normal_chat_not_approval(env):
 
 @requires_ai_rules
 def test_shared_phrase_matrix_via_handle_chat_update(env):
+    import inspect
+    ca = oai.load_channel_approval(AI_RULES_DIR)
+    if "expected_digest" not in inspect.signature(ca.take_approval).parameters:
+        pytest.skip("full phrase matrix requires BigSimmo/ai-rules#780 (main lacks I approve / SAFE_IDIOM_RE)")
     base = env.data["base_request"]
     owner = env.owner
     for idx, case in enumerate(env.data["cases"], start=1):
@@ -233,3 +237,56 @@ def test_two_waiting_requests_conditional_naming_passes_through_to_agent(env):
     )
     assert oai.handle_chat_update(upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW) is None
     assert len(store.list_pending()) == 2
+
+
+@requires_ai_rules
+def test_register_from_approval_prompt_populates_and_verifies_action_digest(env):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    rid = oai.register_from_approval_prompt(
+        config=env.cfg,
+        platform="telegram",
+        chat_type="private",
+        chat_id=env.owner,
+        question="Merge PR 12?",
+        target="pr-12",
+        step="merge",
+        risk="low",
+        issue_id="JOSA-9999",
+        asked_by="hermes-local",
+        ask_message_id="77",
+        command="gh pr merge 12",
+        store=store,
+        now=NOW - dt.timedelta(minutes=2),
+    )
+    assert rid is not None
+    req = next(r for r in store.list_pending() if r.request_id == rid)
+    assert req.action_digest.startswith("sha256:") and req.expected_digest == req.action_digest
+    upd = _tg_msg(
+        "yes, go ahead",
+        owner=env.owner,
+        msg_id=88,
+        date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()),
+        reply_to_msg_id="77",
+    )
+    # Tampered action_digest is refused with request-changed before signing.
+    tampered = oai.PendingOwnerRequest(**{**req.__dict__, "expected_digest": oai.compute_action_digest(
+        channel="telegram", chat_id=env.owner, target="pr-12", step="merge",
+        question="Merge PR 12?", command="gh pr merge 99",
+    )})
+    t_store = oai.PendingRequestStore(clock=lambda: NOW)
+    t_store.register(tampered)
+    bad = oai.handle_chat_update(upd, t_store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert bad is not None and bad.status == "declined" and bad.code == "request-changed"
+    # Direct reply naming a different PR is refused with target-mismatch.
+    wrong_pr = _tg_msg(
+        "yes, merge PR 99",
+        owner=env.owner,
+        msg_id=89,
+        date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()),
+        reply_to_msg_id="77",
+    )
+    wrong = oai.handle_chat_update(wrong_pr, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert wrong is not None and wrong.status == "declined" and wrong.code == "target-mismatch"
+    # Untampered registered request is accepted cleanly (works on both ai-rules main and #780).
+    ok = oai.handle_chat_update(upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert ok is not None and ok.status == "accepted"

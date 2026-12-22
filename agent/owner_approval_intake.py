@@ -14,7 +14,9 @@ from __future__ import annotations
 import base64
 import dataclasses
 import datetime as dt
+import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -240,6 +242,30 @@ def set_pending_ask_message_id(
     return (store or _DEFAULT_PENDING_STORE).set_ask_message_id(request_id, ask_message_id)
 
 
+def compute_action_digest(
+    *,
+    channel: str,
+    chat_id: str,
+    target: str,
+    step: str,
+    question: str,
+    hard_line: Optional[str] = None,
+    command: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 digest binding a pending request to its exact action."""
+    payload = {
+        "channel": str(channel or ""),
+        "chat_id": str(chat_id or ""),
+        "command": str(command or ""),
+        "hard_line": str(hard_line or ""),
+        "question": str(question or ""),
+        "step": str(step or ""),
+        "target": str(target or ""),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
 def register_from_approval_prompt(
     *,
     config: OwnerIntakeConfig,
@@ -254,6 +280,7 @@ def register_from_approval_prompt(
     asked_by: str = "",
     ask_message_id: str = "",
     ttl_s: Optional[float] = None,
+    command: str = "",
     store: Optional[PendingRequestStore] = None,
     now: Optional[dt.datetime] = None,
 ) -> Optional[str]:
@@ -271,18 +298,33 @@ def register_from_approval_prompt(
             return None
         if str(chat_type).lower() not in ("dm", "private") or not str(chat_id or "").strip():
             return None
+        eff_target = str(target or "hermes-exec")
+        eff_step = str(step or "exec-approval")
+        eff_question = str(question or "")
+        eff_hard_line = "hard-line" if str(risk) == "hard_line" else None
+        digest = compute_action_digest(
+            channel="telegram",
+            chat_id=str(chat_id),
+            target=eff_target,
+            step=eff_step,
+            question=eff_question,
+            hard_line=eff_hard_line,
+            command=command,
+        )
         request = PendingOwnerRequest(
             request_id="req-" + uuid.uuid4().hex[:16],
             channel="telegram",
             chat_id=str(chat_id),
             asked_at=(now or _utcnow()).isoformat(),
-            target=str(target or "hermes-exec"),
-            step=str(step or "exec-approval"),
-            question=str(question or ""),
+            target=eff_target,
+            step=eff_step,
+            question=eff_question,
             asked_by=asked_by or config.taken_by or "hermes-local",
             issue_id=str(issue_id or ""),
-            hard_line="hard-line" if str(risk) == "hard_line" else None,
+            hard_line=eff_hard_line,
             ask_message_id=str(ask_message_id or ""),
+            action_digest=digest,
+            expected_digest=digest,
         )
         ttl = dt.timedelta(seconds=ttl_s) if ttl_s is not None and ttl_s > 0 else None
         (store or _DEFAULT_PENDING_STORE).register(request, ttl=ttl)
@@ -313,12 +355,20 @@ def _match_words(text: str) -> set[str]:
     return base | {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text or "")}
 
 
-def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool = True) -> bool:
+def _explicit_target_conflict(text: Any, req: PendingOwnerRequest) -> bool:
     if not isinstance(text, str):
         return False
     said_prs = {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text)}
+    if not said_prs:
+        return False
     target_prs = {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(f"{req.target} {req.question}")}
-    if said_prs and not (said_prs & target_prs):
+    return not (said_prs <= target_prs)
+
+
+def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool = True) -> bool:
+    if not isinstance(text, str):
+        return False
+    if _explicit_target_conflict(text, req):
         return False
     said = _match_words(text)
     wholes = (req.target, req.step) if allow_step_only else (req.target,)
@@ -874,7 +924,8 @@ def _handle_telegram_update_inner(
         request_id=pending.request_id,
         edited_override=edited_override,
     )
-    ca_pending = ca.Pending(
+    pending_fields = {f.name for f in dataclasses.fields(ca.Pending)}
+    ca_pending_kwargs: dict[str, Any] = dict(
         request_id=pending.request_id,
         channel=pending.channel,
         chat_id=pending.chat_id,
@@ -884,25 +935,59 @@ def _handle_telegram_update_inner(
         question=pending.question,
         asked_by=pending.asked_by,
         hard_line=pending.hard_line,
-        expires_at=pending.expires_at,
-        action_digest=pending.action_digest,
     )
+    if "expires_at" in pending_fields:
+        ca_pending_kwargs["expires_at"] = pending.expires_at
+    if "action_digest" in pending_fields:
+        ca_pending_kwargs["action_digest"] = pending.action_digest
+    ca_pending = ca.Pending(**ca_pending_kwargs)
+
+    take_params = inspect.signature(ca.take_approval).parameters
+    eff_expected_digest = str(pending.expected_digest or pending.action_digest)
+    eff_now = now or _utcnow()
+    take_kwargs: dict[str, Any] = dict(
+        taken_by=config.taken_by,
+        allowlist=allowlist,
+        signer=signer,
+        store=store,
+        sinks=sinks,
+        key_id=config.key_id,
+        bot_ids=frozenset(config.bot_ids),
+        now=now,
+    )
+    supports_extended = (
+        "pending_count" in take_params
+        and "expected_digest" in take_params
+        and "expires_at" in pending_fields
+        and "action_digest" in pending_fields
+    )
+    if "pending_count" in take_params:
+        take_kwargs["pending_count"] = pending_count
+    if "expected_digest" in take_params:
+        take_kwargs["expected_digest"] = eff_expected_digest
 
     try:
-        record = ca.take_approval(
-            ev,
-            ca_pending,
-            taken_by=config.taken_by,
-            allowlist=allowlist,
-            signer=signer,
-            store=store,
-            sinks=sinks,
-            key_id=config.key_id,
-            bot_ids=frozenset(config.bot_ids),
-            now=now,
-            pending_count=pending_count,
-            expected_digest=str(pending.expected_digest or pending.action_digest),
-        )
+        # Support current ai-rules main (without #780 fields/kwargs) while failing closed on every Item 11/12 rule.
+        if not supports_extended:
+            if hasattr(ca, "check_event"):
+                ca.check_event(ev, ca_pending, allowlist=allowlist, bot_ids=frozenset(config.bot_ids), now=now)
+            if pending.expires_at:
+                exp = dt.datetime.fromisoformat(pending.expires_at.replace("Z", "+00:00"))
+                if eff_now > exp:
+                    raise ca.Declined("request-expired", "pending request expired")
+            if (pending.action_digest or eff_expected_digest) and pending.action_digest != eff_expected_digest:
+                raise ca.Declined("request-changed", "action changed since request was asked")
+            if _explicit_target_conflict(ev.text, pending):
+                raise ca.Declined("target-mismatch", "message names a different request")
+            direct_reply = bool(ev.reply_to and ev.reply_to == pending.request_id)
+            named = _names_request(ev.text, pending, allow_step_only=(pending_count == 1))
+            if pending_count > 1 and not direct_reply and not named:
+                raise ca.Declined("ambiguous-pending", "multiple requests waiting; reply directly or name the request")
+            if _is_bare_affirmative(ev.text) and not direct_reply:
+                raise ca.Declined("bare-without-reply", "bare ok/yes/sure requires a direct reply link")
+            if not direct_reply and not named:
+                raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
+        record = ca.take_approval(ev, ca_pending, **take_kwargs)
     except ca.Declined as exc:
         # Log ONLY the refusal code — never the owner's words.
         logger.info("Owner approval intake declined (code=%s)", exc.code)

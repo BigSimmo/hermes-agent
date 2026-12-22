@@ -61,6 +61,8 @@
     {"id": "accept-do-it-reply", "text": "do it", "reply_to": "req1", "expect": "accept", "risk": "low"},
     {"id": "accept-do-it-now-reply", "text": "do it now", "reply_to": "req1", "expect": "accept", "risk": "low"},
     {"id": "refuse-do-question", "text": "do you want me to merge", "reply_to": "req1", "expect": "refuse", "code_group": "not_affirmative"},
-    {"id": "refuse-two-pending-generic-step", "text": "please merge it", "reply_to": "", "pending_count": 2, "expect": "refuse", "code_group": "ambiguous"}
+    {"id": "refuse-two-pending-generic-step", "text": "please merge it", "reply_to": "", "pending_count": 2, "expect": "refuse", "code_group": "ambiguous"},
+    {"id": "refuse-direct-reply-wrong-pr", "text": "yes, merge PR 99", "reply_to": "req1", "expect": "refuse", "code_group": "target_mismatch"},
+    {"id": "refuse-direct-reply-extra-pr", "text": "yes, merge PR 12 and PR 99", "reply_to": "req1", "expect": "refuse", "code_group": "target_mismatch"}
   ]
 }

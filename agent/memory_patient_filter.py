@@ -41,6 +41,16 @@ _IDENT_KEY_RE = re.compile(
 
 _lock = threading.Lock()
 _cache: dict[str, Any] = {}  # path -> loaded module, or the exception that stopped it loading
+_MAX_SCREEN_DEPTH = 64
+_MAX_SCREEN_NODES = 20_000
+
+
+class PatientScreeningRefused(RuntimeError):
+    """Raised when strict outbound patient screening cannot clear a complete payload."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _load(path: str) -> Any:
@@ -69,24 +79,126 @@ def is_supermemory_provider(name: Any) -> bool:
     return "supermemory" in str(name or "").strip().lower()
 
 
-def _mask_all_strings(obj: Any, replacement: str) -> Any:
-    """Recursively replace non-empty strings (and numeric identifier leaves) while keeping shape."""
+def _mask_all_strings(obj: Any, replacement: str, _depth: int = 0, _seen: set[int] | None = None) -> Any:
+    """Recursively replace strings, mapping keys, identifier leaves, and non-primitive values."""
+    if _depth > _MAX_SCREEN_DEPTH:
+        return replacement
+    if obj is None or isinstance(obj, bool):
+        return obj
     if isinstance(obj, str):
         return replacement if obj else obj
-    if isinstance(obj, dict):
-        return {
-            k: (
-                replacement
-                if (isinstance(v, (int, float)) and not isinstance(v, bool) and _IDENT_KEY_RE.search(str(k)))
-                else _mask_all_strings(v, replacement)
-            )
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list):
-        return [_mask_all_strings(item, replacement) for item in obj]
-    if isinstance(obj, tuple):
-        return tuple(_mask_all_strings(item, replacement) for item in obj)
-    return obj
+    if isinstance(obj, (int, float)):
+        return obj
+    if isinstance(obj, (dict, list, tuple)):
+        seen = set() if _seen is None else _seen
+        oid = id(obj)
+        if oid in seen:
+            return replacement
+        seen.add(oid)
+        try:
+            if isinstance(obj, dict):
+                masked_dict: dict[Any, Any] = {}
+                for idx, (k, v) in enumerate(obj.items()):
+                    safe_key = f"{replacement}:{idx}" if k != "" else k
+                    masked_val = (
+                        replacement
+                        if (isinstance(v, (int, float)) and not isinstance(v, bool) and _IDENT_KEY_RE.search(str(k)))
+                        else _mask_all_strings(v, replacement, _depth + 1, seen)
+                    )
+                    masked_dict[safe_key] = masked_val
+                return masked_dict
+            items = [_mask_all_strings(item, replacement, _depth + 1, seen) for item in obj]
+            return tuple(items) if isinstance(obj, tuple) else items
+        finally:
+            seen.discard(oid)
+    return replacement
+
+
+def _collect_keys_and_validate(obj: Any) -> list[str]:
+    """Validate that ``obj`` contains only plain serializable primitives/containers and collect all mapping keys."""
+    keys: list[str] = []
+    seen: set[int] = set()
+    nodes = 0
+
+    def walk(cur: Any, depth: int) -> None:
+        nonlocal nodes
+        if depth > _MAX_SCREEN_DEPTH:
+            raise PatientScreeningRefused("screening_depth_exceeded")
+        nodes += 1
+        if nodes > _MAX_SCREEN_NODES:
+            raise PatientScreeningRefused("screening_size_exceeded")
+        if cur is None or type(cur) in (bool, int, float, str):
+            return
+        ctype = type(cur)
+        if ctype not in (dict, list, tuple):
+            raise PatientScreeningRefused("unscreenable_value")
+        oid = id(cur)
+        if oid in seen:
+            raise PatientScreeningRefused("cyclic_payload")
+        seen.add(oid)
+        try:
+            if ctype is dict:
+                for k, v in cur.items():
+                    ktype = type(k)
+                    if k is not None and ktype not in (bool, int, float, str):
+                        raise PatientScreeningRefused("unscreenable_mapping_key")
+                    if k is not None and ktype is not bool:
+                        keys.append(str(k))
+                    walk(v, depth + 1)
+            else:
+                for item in cur:
+                    walk(item, depth + 1)
+        finally:
+            seen.discard(oid)
+
+    walk(obj, 0)
+    return keys
+
+
+def _verify_shape_and_keys(orig: Any, screened: Any) -> bool:
+    """Return True only when ``screened`` preserves exact container types, lengths, and mapping keys."""
+    if orig is None or type(orig) in (bool, int, float):
+        return type(screened) is type(orig)
+    if type(orig) is str:
+        return type(screened) is str
+    otype = type(orig)
+    if otype is dict:
+        if type(screened) is not dict or len(screened) != len(orig):
+            return False
+        for k, v in orig.items():
+            if k not in screened or not _verify_shape_and_keys(v, screened[k]):
+                return False
+        return True
+    if otype in (list, tuple):
+        if type(screened) not in (list, tuple) or len(screened) != len(orig):
+            return False
+        return all(_verify_shape_and_keys(a, b) for a, b in zip(orig, screened))
+    return False
+
+
+def _restore_tuples(orig: Any, screened: Any) -> Any:
+    """Convert list elements back to tuple where ``orig`` had tuple containers."""
+    otype = type(orig)
+    if otype is tuple and type(screened) in (list, tuple):
+        return tuple(_restore_tuples(a, b) for a, b in zip(orig, screened))
+    if otype is list and type(screened) in (list, tuple):
+        return [_restore_tuples(a, b) for a, b in zip(orig, screened)]
+    if otype is dict and type(screened) is dict:
+        return {k: _restore_tuples(v, screened[k]) for k, v in orig.items()}
+    return screened
+
+
+def _call_check_object(check_obj: Any, target: Any, tier: str) -> dict[str, Any] | None:
+    try:
+        try:
+            chk = check_obj(target, tier=tier)
+        except TypeError:
+            chk = check_obj(target)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(chk, dict) or not isinstance(chk.get("blocked"), bool):
+        return None
+    return chk
 
 
 def mask_patient_details(text: str, *, require_filter: bool = False) -> str:
@@ -112,50 +224,90 @@ def mask_patient_details(text: str, *, require_filter: bool = False) -> str:
     return result["value"]
 
 
-def screen_structured_patient_data(value: Any, *, require_filter: bool = False) -> Any:
-    """Screen a whole structured payload (preserving sibling/cross-row relationships) before dispatch."""
-    was_tuple = isinstance(value, tuple)
+def screen_structured_patient_data(
+    value: Any,
+    *,
+    require_filter: bool = False,
+    raise_on_refusal: bool = False,
+) -> Any:
+    """Screen a whole structured payload (preserving sibling/cross-row/key relationships) before dispatch.
+
+    When ``raise_on_refusal`` is True, raises :class:`PatientScreeningRefused` instead of returning a
+    placeholder-masked payload so strict callers can skip provider dispatch completely.
+    """
     if not require_filter and not is_enabled():
         return value
+
+    def _fail(reason: str, replacement: str) -> Any:
+        if raise_on_refusal:
+            raise PatientScreeningRefused(reason)
+        return _mask_all_strings(value, replacement)
+
+    key_texts: list[str] = []
+    if require_filter:
+        try:
+            key_texts = _collect_keys_and_validate(value)
+        except PatientScreeningRefused as exc:
+            return _fail(exc.reason, UNAVAILABLE)
+
     path = os.environ.get(ENV_VAR, "").strip()
     if not path:
-        return _mask_all_strings(value, UNAVAILABLE)
+        return _fail("patient_filter_unavailable", UNAVAILABLE)
     module = _load(path)
     if isinstance(module, Exception):
-        return _mask_all_strings(value, UNAVAILABLE)
+        return _fail("patient_filter_unavailable", UNAVAILABLE)
     mask = getattr(module, "PATIENT_MASK", _DEFAULT_MASK)
+    wrapped = bool(key_texts)
+    screen_input: Any = {"payload": value, "keys": key_texts} if wrapped else value
     try:
-        res = module.redact_object_patient_data(value)
+        res = module.redact_object_patient_data(screen_input)
     except Exception:  # noqa: BLE001
-        return _mask_all_strings(value, UNAVAILABLE)
+        return _fail("patient_filter_error", UNAVAILABLE)
     if not isinstance(res, dict) or not isinstance(res.get("blocked"), bool):
-        return _mask_all_strings(value, UNAVAILABLE)
+        return _fail("invalid_filter_result", UNAVAILABLE)
     if res["blocked"]:
-        return _mask_all_strings(value, mask)
+        return _fail("patient_data_blocked", mask)
     if "value" not in res:
-        return _mask_all_strings(value, UNAVAILABLE)
-    out = res["value"]
-    if (isinstance(value, str) and not isinstance(out, str)) or (
-        isinstance(value, dict) and not isinstance(out, dict)
-    ) or (
-        isinstance(value, (list, tuple)) and (not isinstance(out, (list, tuple)) or len(out) != len(value))
-    ):
-        return _mask_all_strings(value, UNAVAILABLE)
+        return _fail("invalid_filter_result", UNAVAILABLE)
+    raw_out = res["value"]
+    if wrapped:
+        if (
+            type(raw_out) is not dict
+            or set(raw_out.keys()) != {"payload", "keys"}
+            or type(raw_out["keys"]) not in (list, tuple)
+            or len(raw_out["keys"]) != len(key_texts)
+            or any(type(a) is not type(b) or a != b for a, b in zip(raw_out["keys"], key_texts))
+        ):
+            return _fail("mapping_key_patient_data", mask)
+        out = raw_out["payload"]
+    else:
+        out = raw_out
+    if not _verify_shape_and_keys(value, out):
+        return _fail("container_shape_mismatch", UNAVAILABLE)
     check_obj = getattr(module, "check_object_patient_data", None)
-    if callable(check_obj):
-        tier = getattr(module, "PATIENT_WRITE_TIER", "paperclip_write")
-        try:
+    tier = getattr(module, "PATIENT_WRITE_TIER", "paperclip_write")
+    if wrapped and res.get("changed") is True:
+        # Refuse if a mapping key caused or participated in the match (values alone would not trigger).
+        if callable(check_obj):
+            chk_no_keys = _call_check_object(check_obj, value, tier)
+            if chk_no_keys is None or not chk_no_keys["blocked"]:
+                return _fail("mapping_key_patient_data", mask)
+        else:
             try:
-                chk = check_obj(out, tier=tier)
-            except TypeError:
-                chk = check_obj(out)
-        except Exception:  # noqa: BLE001
-            return _mask_all_strings(value, mask)
-        if not isinstance(chk, dict) or not isinstance(chk.get("blocked"), bool) or chk["blocked"]:
-            return _mask_all_strings(value, mask)
-    if was_tuple and isinstance(out, list):
-        return tuple(out)
-    return out
+                res_no_keys = module.redact_object_patient_data(value)
+            except Exception:  # noqa: BLE001
+                return _fail("patient_filter_error", UNAVAILABLE)
+            if (
+                not isinstance(res_no_keys, dict)
+                or not isinstance(res_no_keys.get("blocked"), bool)
+                or (not res_no_keys["blocked"] and res_no_keys.get("changed") is not True)
+            ):
+                return _fail("mapping_key_patient_data", mask)
+    if callable(check_obj):
+        chk = _call_check_object(check_obj, raw_out, tier)
+        if chk is None or chk["blocked"]:
+            return _fail("recheck_failed", mask)
+    return _restore_tuples(value, out)
 
 
 def _reset_cache_for_tests() -> None:

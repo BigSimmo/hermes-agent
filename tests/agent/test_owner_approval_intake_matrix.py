@@ -109,6 +109,22 @@ def test_bare_yes_without_reply_is_normal_chat_not_approval(env):
 
 
 @requires_ai_rules
+@pytest.mark.parametrize("text", ["yes, send wa-health-mail reply to Dr Smith", "yes, send the WA Health reply for wa-health-mail",
+                                  "yes, send reply wa-health-mail but wait"])
+def test_words_beyond_the_ask_never_approve_a_hard_line(env, text):
+    if not hasattr(oai.load_channel_approval(AI_RULES_DIR), "hard_line_words"):
+        pytest.skip("needs the ai-rules version that accepts only the words of the ask")
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="req-extra", channel="telegram", chat_id=env.owner, asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(),
+        target="wa-health-mail", step="send-reply", question="Send the WA Health reply to Dr Smith?", asked_by="hermes-local",
+        issue_id="JOSA-9999", hard_line="wa-health-send", ask_message_id="77"))
+    msg = _tg_msg(text, owner=env.owner, msg_id=121, date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()), reply_to_msg_id="77")
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is not None and out.status == "declined" and not env.sent
+
+
+@requires_ai_rules
 def test_shared_phrase_matrix_via_handle_chat_update(env):
     import inspect
     ca = oai.load_channel_approval(AI_RULES_DIR)
@@ -426,7 +442,7 @@ def test_pr_reference_table():
         ("yes, delete delete-guard", "delete-guard", "delete", "unrecoverable-delete", True),
         ("yes, wa-health-mail", "wa-health-mail", "send-reply", "wa-health-send", False),
         ("yes, draft wa-health-mail reply to Dr Smith", "wa-health-mail", "send-reply", "wa-health-send", False),
-        ("yes, send wa-health-mail reply to Dr Smith", "wa-health-mail", "send-reply", "wa-health-send", True),
+        ("yes, send reply wa-health-mail", "wa-health-mail", "send-reply", "wa-health-send", True),
         ("yes, prod-db", "prod-db", "exec-approval", "unrecoverable-delete", False),
         ("yes, exec approval prod-db", "prod-db", "exec approval", "unrecoverable-delete", False),
         ("yes, exec approval prod-db", "prod-db", "EXEC_APPROVAL", "unrecoverable-delete", False),

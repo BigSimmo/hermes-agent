@@ -81,6 +81,11 @@
     {"id": "refuse-direct-reply-ambiguous-pr-word", "text": "yes, merge the other PR", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"},
     {"id": "refuse-same-verb-different-target", "text": "yes, delete staging-db", "reply_to": "", "target": "prod-db", "step": "delete", "question": "Delete prod-db?", "expect": "refuse", "code_group": "not_linked"},
     {"id": "refuse-generic-step-single-pending", "text": "yes, send", "reply_to": "", "target": "wa-mail", "step": "send", "question": "Send the reply?", "expect": "refuse", "code_group": "not_linked"},
-    {"id": "refuse-shared-question-words-without-target", "text": "yes, deploy the noisy blue worker", "reply_to": "", "target": "prod-api", "step": "deploy", "question": "Deploy the noisy blue worker?", "expect": "refuse", "code_group": "not_linked"}
+    {"id": "refuse-shared-question-words-without-target", "text": "yes, deploy the noisy blue worker", "reply_to": "", "target": "prod-api", "step": "deploy", "question": "Deploy the noisy blue worker?", "expect": "refuse", "code_group": "not_linked"},
+    {"id": "refuse-hardline-target-only", "text": "yes, prod-db", "reply_to": "req1", "target": "prod-db", "step": "delete", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"},
+    {"id": "refuse-hardline-wrong-operation", "text": "yes, restart prod-db", "reply_to": "req1", "target": "prod-db", "step": "delete", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"},
+    {"id": "accept-hardline-operation-and-target", "text": "yes, delete prod-db", "reply_to": "req1", "target": "prod-db", "step": "delete", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "accept", "risk": "hard_line"},
+    {"id": "refuse-hardline-verb-only-inside-target", "text": "yes, prod-delete-db", "reply_to": "req1", "target": "prod-delete-db", "step": "delete", "question": "Delete prod-delete-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"},
+    {"id": "refuse-hardline-placeholder-step", "text": "yes, exec prod-db", "reply_to": "req1", "target": "prod-db", "step": "exec", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"}
   ]
 }

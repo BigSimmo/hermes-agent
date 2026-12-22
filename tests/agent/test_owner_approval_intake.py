@@ -1082,6 +1082,10 @@ def test_unlinked_affirmative_never_reaches_legacy_approval_while_owner_request_
     ("yes, restart it", "test-service-x", "restart", "hard-line", False),
     ("yes, restart it", "test-service-x", "restart", None, True),
     ("yes, restart test-service-x", "test-service-x", "restart", "hard-line", True),
+    ("yes, test-service-x", "test-service-x", "restart", "hard-line", False),
+    ("yes, delete test-service-x", "test-service-x", "restart", "hard-line", False),
+    ("yes, delete-guard", "delete-guard", "delete", "hard-line", False),
+    ("yes, delete delete-guard", "delete-guard", "delete", "hard-line", True),
     ("please merge PR 12", "BigSimmo/x#12", "merge", None, True),
 ])
 def test_only_real_identification_names_a_request(text, target, step, hard, expected):

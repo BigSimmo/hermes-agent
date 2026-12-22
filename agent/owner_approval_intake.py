@@ -471,12 +471,37 @@ _GENERIC_NAMES = frozenset({
     "hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run", "merge", "deploy",
     "send", "delete", "push", "release", "publish",
 })
+_GENERIC_STEP_NAMES = frozenset({"hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run"})
+
+
+def _names_operation(text: Any, req: PendingOwnerRequest) -> bool:
+    """True only when typed words explicitly name the requested operation outside the target text."""
+    if not isinstance(text, str):
+        return False
+    step_raw = (getattr(req, "step", "") or "").strip().lower()
+    step_tokens = re.findall(r"[a-z0-9]+", step_raw)
+    if not step_tokens or step_raw in _GENERIC_STEP_NAMES:
+        return False
+    # Remove matched PR/URL refs and all occurrences of the contiguous target phrase so a target
+    # name like "prod-delete-db" (even repeated) cannot satisfy step="delete" by itself.
+    cleaned_text = _pr_refs(text)[1]
+    said = " " + " ".join(re.findall(r"[a-z0-9]+", cleaned_text.lower())) + " "
+    target_parts = re.findall(r"[a-z0-9]+", (getattr(req, "target", "") or "").lower())
+    if target_parts:
+        phrase = f" {' '.join(target_parts)} "
+        while phrase in said:
+            said = said.replace(phrase, " ")
+    said_tokens = set(said.split())
+    return all(tok in said_tokens for tok in step_tokens)
 
 
 def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool = True) -> bool:
     """True only when the words identify this request: its PR number(s), its whole non-generic target,
-    or (one request waiting, not a hard line) its specific step. Question words never identify."""
+    or (one request waiting, not a hard line) its specific step. Hard lines also require the requested
+    operation outside the target text. Question words never identify."""
     if not isinstance(text, str) or _explicit_target_conflict(text, req):
+        return False
+    if req.hard_line and not _names_operation(text, req):
         return False
     known = {n for _, _, n in _pr_refs(req.target)[0]}
     if known and known <= {n for _, _, n in _pr_refs(text)[0]}:
@@ -1119,9 +1144,10 @@ def _handle_telegram_update_inner(
                 raise ca.Declined("ambiguous-pending", "multiple requests waiting; reply directly or name the request")
             if _is_bare_affirmative(ev.text) and not direct_reply:
                 raise ca.Declined("bare-without-reply", "bare ok/yes/sure requires a direct reply link")
-        # Both modes: hard lines require the exact non-generic target, and unlinked replies require real identification.
-        if hard_line and not named:
-            raise ca.Declined("hard-line-needs-explicit-words", "a hard line must name the exact action")
+        # Both modes: hard lines require the exact non-generic target AND matching requested operation;
+        # unlinked replies require real identification.
+        if hard_line and (not named or not _names_operation(ev.text, pending)):
+            raise ca.Declined("hard-line-needs-explicit-words", "a hard line must name the exact operation and target")
         if not direct_reply and not named:
             raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
         record = ca.take_approval(ev, ca_pending, **take_kwargs)

@@ -346,6 +346,28 @@ def test_supermemory_write_guard_masks_before_loopback_sink(tmp_path, monkeypatc
                 assert "Test Person" not in body
                 assert "Z9999999" not in body
                 assert mpf.UNAVAILABLE in body
+
+            # 3. Unset AND blank HERMES_PATIENT_FILTER: Supermemory dispatch still fails closed to UNAVAILABLE.
+            for env_val in (None, "   "):
+                if env_val is None:
+                    monkeypatch.delenv(mpf.ENV_VAR, raising=False)
+                else:
+                    monkeypatch.setenv(mpf.ENV_VAR, env_val)
+                mpf._reset_cache_for_tests()
+                before = len(hits)
+                mgr.sync_all(
+                    SYNTH_PATIENT,
+                    "Ack",
+                    session_id=f"synth-sm-unset-{before}",
+                    messages=[{"role": "user", "content": SYNTH_PATIENT}],
+                )
+                assert mgr.flush_pending(timeout=5.0) is True
+                mgr.on_memory_write("add", "memory", SYNTH_PATIENT, {"note": SYNTH_PATIENT})
+                assert len(hits) == before + 2
+                for body in hits[before:]:
+                    assert "Test Person" not in body
+                    assert "Z9999999" not in body
+                    assert mpf.UNAVAILABLE in body
         finally:
             mgr.shutdown_all()
     finally:

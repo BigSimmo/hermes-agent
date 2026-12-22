@@ -59,11 +59,18 @@ def is_enabled() -> bool:
     return bool(os.environ.get(ENV_VAR, "").strip())
 
 
-def mask_patient_details(text: str) -> str:
-    """``text`` with patient details masked, unchanged when the filter is off."""
-    path = os.environ.get(ENV_VAR, "").strip()
-    if not path or not isinstance(text, str) or not text:
+def is_supermemory_provider(name: Any) -> bool:
+    """True when a MemoryProvider writes to Supermemory (must fail closed when filter is unset)."""
+    return str(name or "").strip().lower().startswith("supermemory")
+
+
+def mask_patient_details(text: str, *, require_filter: bool = False) -> str:
+    """``text`` with patient details masked; fails closed when ``require_filter`` is True or filter errors."""
+    if not isinstance(text, str) or not text:
         return text
+    path = os.environ.get(ENV_VAR, "").strip()
+    if not path:
+        return UNAVAILABLE if require_filter else text
     module = _load(path)
     if isinstance(module, Exception):
         return UNAVAILABLE
@@ -71,10 +78,12 @@ def mask_patient_details(text: str) -> str:
         result = module.redact_object_patient_data(text)
     except Exception:  # noqa: BLE001
         return UNAVAILABLE
-    if result.get("blocked"):
+    if not isinstance(result, dict) or not isinstance(result.get("blocked"), bool):
+        return UNAVAILABLE
+    if result["blocked"]:
         return getattr(module, "PATIENT_MASK", _DEFAULT_MASK)
     value = result.get("value", text)
-    return value if isinstance(value, str) else text
+    return value if isinstance(value, str) else UNAVAILABLE
 
 
 def _reset_cache_for_tests() -> None:

@@ -18,7 +18,7 @@ from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.redact import redact_for_egress
-from agent.memory_patient_filter import mask_patient_details
+from agent.memory_patient_filter import is_supermemory_provider, mask_patient_details
 
 from agent.memory_caller_scope import bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
 # Moved to agent.memory_context / agent.memory_manager_tools; still importable here because agent.memory_manager is a public
@@ -87,18 +87,18 @@ def _accepts_require_checkpoint(fn: Callable[..., Any]) -> bool:
 
 # -- Provider egress scrubbing -----------------------------------------------
 
-def _scrub(text: str) -> str:
+def _scrub(text: str, *, require_patient_filter: bool = False) -> str:
     """The shared egress scrub. Like chat-platform and cron delivery it holds even when
     ``security.redact_secrets`` is off (that setting governs local logs, not what leaves the agent)
-    and fails closed. When ``HERMES_PATIENT_FILTER`` is set, patient details are masked too
-    (see ``agent.memory_patient_filter``)."""
-    return mask_patient_details(redact_for_egress(text))
+    and fails closed. Supermemory providers require ``HERMES_PATIENT_FILTER`` and fail closed
+    to ``[patient-filter-unavailable]`` when unset or blank (see ``agent.memory_patient_filter``)."""
+    return mask_patient_details(redact_for_egress(text), require_filter=require_patient_filter)
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
 
 
-def _redact_for_provider(*values: Any) -> Any:
+def _redact_for_provider(*values: Any, require_patient_filter: bool = False) -> Any:
     """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
 
     Providers archive whatever they are handed (#115104), so each manager fan-out (turn sync, recall
@@ -125,7 +125,7 @@ def _redact_for_provider(*values: Any) -> Any:
         return value
 
     def scrub(text: str) -> str:
-        out = _scrub(text)
+        out = _scrub(text, require_patient_filter=require_patient_filter)
         if out != text:
             learned.update(set(_TOKEN_RE.findall(text)) - set(_TOKEN_RE.findall(out)))
         return out
@@ -137,11 +137,13 @@ def _redact_for_provider(*values: Any) -> Any:
     return scrubbed[0] if len(scrubbed) == 1 else tuple(scrubbed)
 
 
-def _redact_messages_for_egress(messages: Optional[list[Any]]) -> Optional[list[Any]]:
+def _redact_messages_for_egress(messages: Optional[list[Any]], *, require_patient_filter: bool = False) -> Optional[list[Any]]:
     """Scrubbed copies of whole transcript rows for a provider; a ``pre_llm_call`` veto's typed text
     (display-only metadata) never leaves the host."""
     from agent.message_metadata import without_withheld_prompts
-    return None if messages is None else list(_redact_for_provider(without_withheld_prompts(messages)))
+    return None if messages is None else list(
+        _redact_for_provider(without_withheld_prompts(messages), require_patient_filter=require_patient_filter)
+    )
 
 
 class _StuckCallGate:
@@ -366,9 +368,16 @@ class MemoryManager:
         clean_query = self._strip_skill_scaffolding(query)
         if not clean_query or not self._owner_allows("prefetch"):
             return ""
-        clean_query = _redact_for_provider(clean_query)
+        clean_query_base = _redact_for_provider(clean_query)
+        clean_query_strict = (
+            _redact_for_provider(clean_query, require_patient_filter=True)
+            if any(is_supermemory_provider(p.name) for p in self._providers) else clean_query_base
+        )
         parts = self._each_provider(
-            "prefetch failed (non-fatal)", lambda p: self._prefetch_provider(p, clean_query, session_id=session_id),
+            "prefetch failed (non-fatal)",
+            lambda p: self._prefetch_provider(
+                p, clean_query_strict if is_supermemory_provider(p.name) else clean_query_base, session_id=session_id,
+            ),
         )
         return "\n\n".join(p for p in parts if p and p.strip())
 
@@ -445,10 +454,18 @@ class MemoryManager:
         clean_query = self._strip_skill_scaffolding(query) if providers else None
         if not clean_query or not self._owner_allows("queue_prefetch"):
             return
-        clean_query = _redact_for_provider(clean_query)
+        clean_query_base = _redact_for_provider(clean_query)
+        clean_query_strict = (
+            _redact_for_provider(clean_query, require_patient_filter=True)
+            if any(is_supermemory_provider(p.name) for p in providers) else clean_query_base
+        )
         self._submit_background(lambda: self._each_provider(
             "queue_prefetch failed (non-fatal)",
-            lambda p: self._call_unless_stalled(p, lambda: p.queue_prefetch(clean_query, session_id=session_id)),
+            lambda p: self._call_unless_stalled(
+                p, lambda: p.queue_prefetch(
+                    clean_query_strict if is_supermemory_provider(p.name) else clean_query_base, session_id=session_id,
+                ),
+            ),
             providers=providers,
         ), kind="prefetch")
 
@@ -477,17 +494,24 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn"):
             return
+        has_sm = any(is_supermemory_provider(p.name) for p in providers)
+        sm_pack = (
+            _redact_for_provider(clean_user_content, assistant_content, messages, require_patient_filter=True)
+            if has_sm else None
+        )
         clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
             clean_user_content, assistant_content, messages)
-        optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author}
 
         def _sync(provider: MemoryProvider) -> None:
+            u, a, m = sm_pack if (sm_pack is not None and is_supermemory_provider(provider.name)) else (
+                clean_user_content, assistant_content, redacted_messages,
+            )
             kwargs: dict[str, Any] = {"session_id": session_id}
-            for keyword, value in optional_kwargs.items():
+            for keyword, value in (("messages", m), ("turn_author", turn_author)):
                 if value is not None and self._provider_sync_accepts(provider, keyword):
                     kwargs[keyword] = value
             self._call_unless_stalled(
-                provider, lambda: provider.sync_turn(clean_user_content, assistant_content, **kwargs))
+                provider, lambda: provider.sync_turn(u, a, **kwargs))
 
         self._submit_background(
             lambda: self._each_provider("sync_turn failed", _sync, level=logging.WARNING, providers=providers)
@@ -621,7 +645,7 @@ class MemoryManager:
         accepted = self._tool_call_keywords(provider)
         if accepted is not None:
             kwargs = {k: v for k, v in kwargs.items() if k in accepted}
-        args = _redact_for_provider(args)
+        args = _redact_for_provider(args, require_patient_filter=is_supermemory_provider(provider.name))
         from hermes_cli.observability.shared_metrics_loop import record_provider_memory_call
         try:
             result = provider.handle_tool_call(tool_name, args, **kwargs)
@@ -637,26 +661,49 @@ class MemoryManager:
             return
         # previous_message is earlier user text, so it is scrubbed with the message (one learned-token set). The rest
         # are identity/runtime values, raw as in sync_all: masking a phone-number author_id merges two senders.
+        has_sm = any(is_supermemory_provider(p.name) for p in self._providers)
         if "previous_message" in kwargs:
+            sm_msg_prev = (
+                _redact_for_provider(message, kwargs["previous_message"], require_patient_filter=True)
+                if has_sm else None
+            )
             message, previous = _redact_for_provider(message, kwargs["previous_message"])
             kwargs = {**kwargs, "previous_message": previous}
         else:
+            sm_msg_prev = (
+                (_redact_for_provider(message, require_patient_filter=True), None)
+                if has_sm else None
+            )
             message = _redact_for_provider(message)
 
         def _tick(p: MemoryProvider) -> None:
+            use_sm = sm_msg_prev is not None and is_supermemory_provider(p.name)
+            tick_msg = sm_msg_prev[0] if use_sm else message
+            tick_kw = {**kwargs, "previous_message": sm_msg_prev[1]} if (use_sm and "previous_message" in kwargs) else kwargs
             # A provider written before the author kwargs declares (turn_number, message) only; it still gets its tick.
             params = _signature_params(p.on_turn_start)
-            accepted = kwargs if params is None or _has_var_kwargs(params) else {k: v for k, v in kwargs.items() if k in params}
-            p.on_turn_start(turn_number, message, **accepted)
+            accepted = tick_kw if params is None or _has_var_kwargs(params) else {k: v for k, v in tick_kw.items() if k in params}
+            p.on_turn_start(turn_number, tick_msg, **accepted)
 
         self._each_provider("on_turn_start failed", _tick)
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
         if self._fork_turn_hooks_suppressed() or not self._owner_allows("on_session_end"):
             return
-        messages = _redact_messages_for_egress(messages or [])
-        self._each_provider("on_session_end failed", lambda p: p.on_session_end(messages), level=logging.WARNING,
-                            exc_info=True)
+        raw_messages = messages or []
+        sm_messages = (
+            _redact_messages_for_egress(raw_messages, require_patient_filter=True)
+            if any(is_supermemory_provider(p.name) for p in self._providers) else None
+        )
+        redacted_messages = _redact_messages_for_egress(raw_messages)
+        self._each_provider(
+            "on_session_end failed",
+            lambda p: p.on_session_end(
+                sm_messages if (sm_messages is not None and is_supermemory_provider(p.name)) else redacted_messages
+            ),
+            level=logging.WARNING,
+            exc_info=True,
+        )
 
     def commit_session_boundary_async(self, messages: list[dict[str, Any]], *, new_session_id: str,
                                       parent_session_id: str = "", reason: str = "new_session") -> None:
@@ -736,15 +783,22 @@ class MemoryManager:
         parts = []
         checkpoint_succeeded = False
         from agent.message_metadata import without_withheld_prompts
-        messages, evidence_messages = _redact_for_provider(
-            without_withheld_prompts(messages or []), without_withheld_prompts(evidence_messages))
+        raw_m = without_withheld_prompts(messages or [])
+        raw_ev = without_withheld_prompts(evidence_messages)
+        sm_pair = (
+            _redact_for_provider(raw_m, raw_ev, require_patient_filter=True)
+            if any(is_supermemory_provider(p.name) for p in self._providers) else None
+        )
+        messages, evidence_messages = _redact_for_provider(raw_m, raw_ev)
         for provider in self._providers:
             version = self._checkpoint_api_version(provider)
             if version is None:
                 version = _LEGACY_PRE_COMPRESS_API_VERSION
             is_checkpoint_provider = version >= checkpoint_api_version
-            use_evidence = is_checkpoint_provider and evidence_messages is not None
-            provider_messages = evidence_messages if use_evidence else messages
+            use_sm = sm_pair is not None and is_supermemory_provider(provider.name)
+            p_m, p_ev = sm_pair if use_sm else (messages, evidence_messages)
+            use_evidence = is_checkpoint_provider and p_ev is not None
+            provider_messages = p_ev if use_evidence else p_m
             kwargs: dict[str, Any] = {}
             # v1 providers and bare-shape v2 providers never see the signal.
             if is_checkpoint_provider and _accepts_require_checkpoint(provider.on_pre_compress):
@@ -778,18 +832,25 @@ class MemoryManager:
         """Notify external providers when the built-in memory tool writes (skips builtin, the source)."""
         if not self._owner_allows("on_memory_write"):
             return
+        external = [p for p in self._providers if p.name != "builtin"]
+        sm_pair = (
+            _redact_for_provider(content, dict(metadata or {}), require_patient_filter=True)
+            if any(is_supermemory_provider(p.name) for p in external) else None
+        )
         content, metadata = _redact_for_provider(content, dict(metadata or {}))
 
         def _notify(provider: MemoryProvider) -> None:
+            p_content, p_meta = sm_pair if (sm_pair is not None and is_supermemory_provider(provider.name)) else (
+                content, metadata,
+            )
             mode = self._provider_memory_write_metadata_mode(provider)
             if mode == "legacy":
-                provider.on_memory_write(action, target, content)
+                provider.on_memory_write(action, target, p_content)
             elif mode == "positional":
-                provider.on_memory_write(action, target, content, dict(metadata or {}))
+                provider.on_memory_write(action, target, p_content, dict(p_meta or {}))
             else:
-                provider.on_memory_write(action, target, content, metadata=dict(metadata or {}))
+                provider.on_memory_write(action, target, p_content, metadata=dict(p_meta or {}))
 
-        external = [p for p in self._providers if p.name != "builtin"]
         self._each_provider("on_memory_write failed", _notify, providers=external)
 
     # Actions mirrored to external providers; non-mutating results (errors, staged) are
@@ -861,10 +922,17 @@ class MemoryManager:
     def on_delegation(self, task: str, result: str, *, child_session_id: str = "", **kwargs) -> None:
         if self._fork_turn_hooks_suppressed() or not self._owner_allows("on_delegation"):
             return
+        sm_pair = (
+            _redact_for_provider(task, result, require_patient_filter=True)
+            if any(is_supermemory_provider(p.name) for p in self._providers) else None
+        )
         task, result = _redact_for_provider(task, result)
         self._each_provider(
             "on_delegation failed",
-            lambda p: p.on_delegation(task, result, child_session_id=child_session_id, **kwargs),
+            lambda p: p.on_delegation(
+                *(sm_pair if (sm_pair is not None and is_supermemory_provider(p.name)) else (task, result)),
+                child_session_id=child_session_id, **kwargs,
+            ),
         )
 
     def claim_teardown(self, *, session_end: bool) -> bool:

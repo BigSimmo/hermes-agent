@@ -147,6 +147,29 @@ def test_patient_chat_stops_minimax_failover_with_zero_mock_hits(tmp_path, monke
         srv.server_close()
 
 
+def test_screening_refusal_does_not_disable_minimax_fallback_for_later_requests(tmp_path, monkeypatch):
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    fb = {"provider": "minimax-oauth", "model": "MiniMax-M3", "base_url": "http://127.0.0.1:1"}
+    agent = _make_agent(fb)
+    bound = []
+    monkeypatch.setattr("agent.route_binding.bind_route_entry",
+                        lambda ag, *a: (bound.append(ag._active_api_messages), (ag.model, ag.provider))[1])
+    monkeypatch.setattr(cch, "rewrite_prompt_model_identity", lambda *a, **kw: None)
+    monkeypatch.setattr(cch, "_log_fallback_activated", lambda *a, **kw: None)
+    monkeypatch.setattr(cch, "_reset_stale_streak", lambda *a, **kw: None)
+    monkeypatch.setattr(cch, "_fallback_chain_exhausted", lambda *a, **kw: False)
+    monkeypatch.setattr("hermes_cli.observability.shared_metrics_events.record_fallback", lambda **kw: None)
+
+    agent._active_api_messages = [{"role": "user", "content": SYNTH_PATIENT}]
+    assert cch.try_activate_fallback(agent) is False
+    assert bound == []
+
+    agent._fallback_index = 0  # restore_primary_runtime does this between turns
+    agent._active_api_messages = [{"role": "user", "content": SYNTH_CLEAN}]
+    assert cch.try_activate_fallback(agent) is True
+    assert bound == [agent._active_api_messages]
+
+
 def test_broken_configured_filter_fails_closed_on_minimax_failover(tmp_path, monkeypatch):
     monkeypatch.setenv(mpf.ENV_VAR, str(tmp_path / "missing_patient_filter.py"))
     srv, mock_url, hits = _start_mock_server()

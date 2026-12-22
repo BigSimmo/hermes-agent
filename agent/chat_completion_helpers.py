@@ -2067,7 +2067,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             if phi_blocked:
                 logger.warning("Stopped failover to MiniMax (%s): %s", fb_provider, phi_reason)
                 _buffer_fallback_notice(agent, minimax_notice_for_reason(phi_reason))
-                unavailable.add(fb_key)
+                # The refusal is about this request only; never mark the route unavailable.
                 continue
 
         try:

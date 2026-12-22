@@ -31,6 +31,7 @@ import pytest
 from tests.e2e.core.providers._catalog_helpers import Known, gate, known_gate
 from tests.fakes.providers.catalog_fake import CatalogFake
 from tests.fakes.providers.catalog_oauth import NOUS_INVOKE_SCOPE, OAuthFake, make_jwt
+from tests.minimax_filter_stub import write_clean_filter
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX harness")
 
@@ -295,7 +296,8 @@ def test_minimax_oauth_expired_token_refreshes_and_persists(tmp_path, sentinel) 
             "expires_at": _iso(-60), "region": "global", "token_type": "Bearer", "scope": "group_id profile"}},
             "credential_pool": {"openrouter": [OPENROUTER_ROW]}}
         home.seed_auth(seed)
-        proc = home.run(["-z", "Say hi", "--provider", "minimax-oauth", "-m", "MiniMax-M2"])
+        proc = home.run(["-z", "Say hi", "--provider", "minimax-oauth", "-m", "MiniMax-M2"],
+                        extra_env={"HERMES_PATIENT_FILTER": write_clean_filter(tmp_path)})
         info = _describe(proc, fake, sentinel)
         assert proc.returncode == 0 and fake.reply in proc.stdout, f"MiniMax turn failed\n{info}"
         assert fake.refreshes() and fake.refreshes()[0].form.get("refresh_token") == "rt-mm-seed", (

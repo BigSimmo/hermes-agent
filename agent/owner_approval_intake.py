@@ -1119,7 +1119,9 @@ def _handle_telegram_update_inner(
                 raise ca.Declined("ambiguous-pending", "multiple requests waiting; reply directly or name the request")
             if _is_bare_affirmative(ev.text) and not direct_reply:
                 raise ca.Declined("bare-without-reply", "bare ok/yes/sure requires a direct reply link")
-        # Both modes: without a reply link, only real identification of this request counts.
+        # Both modes: hard lines require the exact non-generic target, and unlinked replies require real identification.
+        if hard_line and not named:
+            raise ca.Declined("hard-line-needs-explicit-words", "a hard line must name the exact action")
         if not direct_reply and not named:
             raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
         record = ca.take_approval(ev, ca_pending, **take_kwargs)

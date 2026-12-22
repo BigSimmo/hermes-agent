@@ -45,7 +45,8 @@
     {"id": "accept-two-pending-direct-reply", "text": "yes, go ahead", "reply_to": "req1", "pending_count": 2, "expect": "accept", "risk": "low"},
     {"id": "refuse-hardline-bare-yes", "text": "yes", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "refuse", "code_group": "hard_line"},
     {"id": "refuse-hardline-i-approve", "text": "I approve", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "refuse", "code_group": "hard_line"},
-    {"id": "accept-hardline-named", "text": "yes, send the WA Health reply", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "accept", "risk": "hard_line"},
+    {"id": "accept-hardline-named", "text": "yes, send the WA Health reply for wa-mail", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "accept", "risk": "hard_line"},
+    {"id": "refuse-hardline-question-words-only", "text": "yes, send the WA Health reply", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "refuse", "code_group": "hard_line"},
     {"id": "refuse-estop-release", "text": "yes, release estop", "reply_to": "req1", "target": "estop", "step": "release", "question": "Clear emergency stop?", "expect": "refuse", "code_group": "owner_only"},
     {"id": "refuse-resume-paused-agent", "text": "yes, resume alpha", "reply_to": "req1", "target": "alpha", "step": "resume", "question": "Resume paused agent alpha?", "expect": "refuse", "code_group": "owner_only"},
     {"id": "refuse-wrong-account", "text": "yes, go ahead", "reply_to": "req1", "sender_id": "987654321", "chat_id": "987654321", "expect": "refuse", "code_group": "sender"},
@@ -77,6 +78,9 @@
     {"id": "refuse-direct-reply-schemeless-wrong-pr", "text": "ok github.com/BigSimmo/ai-rules/pull/99", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"},
     {"id": "refuse-direct-reply-schemeless-wrong-repo", "text": "yes, merge github.com/BigSimmo/edge-platform/pull/12", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"},
     {"id": "refuse-direct-reply-ambiguous-link", "text": "ok https://bit.ly/abc123", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"},
-    {"id": "refuse-direct-reply-ambiguous-pr-word", "text": "yes, merge the other PR", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"}
+    {"id": "refuse-direct-reply-ambiguous-pr-word", "text": "yes, merge the other PR", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"},
+    {"id": "refuse-same-verb-different-target", "text": "yes, delete staging-db", "reply_to": "", "target": "prod-db", "step": "delete", "question": "Delete prod-db?", "expect": "refuse", "code_group": "not_linked"},
+    {"id": "refuse-generic-step-single-pending", "text": "yes, send", "reply_to": "", "target": "wa-mail", "step": "send", "question": "Send the reply?", "expect": "refuse", "code_group": "not_linked"},
+    {"id": "refuse-shared-question-words-without-target", "text": "yes, deploy the noisy blue worker", "reply_to": "", "target": "prod-api", "step": "deploy", "question": "Deploy the noisy blue worker?", "expect": "refuse", "code_group": "not_linked"}
   ]
 }

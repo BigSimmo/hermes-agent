@@ -455,10 +455,20 @@ def test_hard_line_bare_yes_refused_and_explicit_words_accepted(intake_env, capl
         http_post=intake_env.http_post,
         now=NOW,
     )
-    assert unlinked.code == "not-linked-to-request" and unlinked.record is None
+    assert unlinked.code == "hard-line-needs-explicit-words" and unlinked.record is None
+
+    # Hard-line direct reply without exact target is refused.
+    no_target = oai.handle_telegram_update(
+        _tg_update(text="Yes, send the WA Health reply to Dr Smith", message_id=53, reply_to_message={"message_id": 40}),
+        hard_pending,
+        config=cfg,
+        http_post=intake_env.http_post,
+        now=NOW,
+    )
+    assert no_target.code == "hard-line-needs-explicit-words" and no_target.record is None
 
     accepted = oai.handle_telegram_update(
-        _tg_update(text="Yes, send the WA Health reply to Dr Smith", message_id=51, reply_to_message={"message_id": 40}),
+        _tg_update(text="Yes, send wa-health-mail reply to Dr Smith", message_id=51, reply_to_message={"message_id": 40}),
         hard_pending,
         config=cfg,
         http_post=intake_env.http_post,

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import threading
 from typing import Any
 
@@ -33,6 +34,10 @@ MINIMAX_FILTER_UNAVAILABLE_NOTICE = (
 )
 _MINIMAX_PROVIDERS = frozenset({"minimax", "minimax-oauth", "minimax-cn"})
 _MINIMAX_HOST_TOKENS = ("minimax.io", "minimaxi.com", "minimax.chat", "api.minimax.")
+_IDENT_KEY_RE = re.compile(
+    r"(?:umrn|mrn|urn|patient|id|identifier|number|num|medicare|tfn|dob|phone|mobile|bsb|account|card)",
+    re.IGNORECASE,
+)
 
 _lock = threading.Lock()
 _cache: dict[str, Any] = {}  # path -> loaded module, or the exception that stopped it loading
@@ -61,7 +66,27 @@ def is_enabled() -> bool:
 
 def is_supermemory_provider(name: Any) -> bool:
     """True when a MemoryProvider writes to Supermemory (must fail closed when filter is unset)."""
-    return str(name or "").strip().lower().startswith("supermemory")
+    return "supermemory" in str(name or "").strip().lower()
+
+
+def _mask_all_strings(obj: Any, replacement: str) -> Any:
+    """Recursively replace non-empty strings (and numeric identifier leaves) while keeping shape."""
+    if isinstance(obj, str):
+        return replacement if obj else obj
+    if isinstance(obj, dict):
+        return {
+            k: (
+                replacement
+                if (isinstance(v, (int, float)) and not isinstance(v, bool) and _IDENT_KEY_RE.search(str(k)))
+                else _mask_all_strings(v, replacement)
+            )
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_mask_all_strings(item, replacement) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_mask_all_strings(item, replacement) for item in obj)
+    return obj
 
 
 def mask_patient_details(text: str, *, require_filter: bool = False) -> str:
@@ -82,8 +107,55 @@ def mask_patient_details(text: str, *, require_filter: bool = False) -> str:
         return UNAVAILABLE
     if result["blocked"]:
         return getattr(module, "PATIENT_MASK", _DEFAULT_MASK)
-    value = result.get("value", text)
-    return value if isinstance(value, str) else UNAVAILABLE
+    if "value" not in result or not isinstance(result["value"], str):
+        return UNAVAILABLE
+    return result["value"]
+
+
+def screen_structured_patient_data(value: Any, *, require_filter: bool = False) -> Any:
+    """Screen a whole structured payload (preserving sibling/cross-row relationships) before dispatch."""
+    was_tuple = isinstance(value, tuple)
+    if not require_filter and not is_enabled():
+        return value
+    path = os.environ.get(ENV_VAR, "").strip()
+    if not path:
+        return _mask_all_strings(value, UNAVAILABLE)
+    module = _load(path)
+    if isinstance(module, Exception):
+        return _mask_all_strings(value, UNAVAILABLE)
+    mask = getattr(module, "PATIENT_MASK", _DEFAULT_MASK)
+    try:
+        res = module.redact_object_patient_data(value)
+    except Exception:  # noqa: BLE001
+        return _mask_all_strings(value, UNAVAILABLE)
+    if not isinstance(res, dict) or not isinstance(res.get("blocked"), bool):
+        return _mask_all_strings(value, UNAVAILABLE)
+    if res["blocked"]:
+        return _mask_all_strings(value, mask)
+    if "value" not in res:
+        return _mask_all_strings(value, UNAVAILABLE)
+    out = res["value"]
+    if (isinstance(value, str) and not isinstance(out, str)) or (
+        isinstance(value, dict) and not isinstance(out, dict)
+    ) or (
+        isinstance(value, (list, tuple)) and (not isinstance(out, (list, tuple)) or len(out) != len(value))
+    ):
+        return _mask_all_strings(value, UNAVAILABLE)
+    check_obj = getattr(module, "check_object_patient_data", None)
+    if callable(check_obj):
+        tier = getattr(module, "PATIENT_WRITE_TIER", "paperclip_write")
+        try:
+            try:
+                chk = check_obj(out, tier=tier)
+            except TypeError:
+                chk = check_obj(out)
+        except Exception:  # noqa: BLE001
+            return _mask_all_strings(value, mask)
+        if not isinstance(chk, dict) or not isinstance(chk.get("blocked"), bool) or chk["blocked"]:
+            return _mask_all_strings(value, mask)
+    if was_tuple and isinstance(out, list):
+        return tuple(out)
+    return out
 
 
 def _reset_cache_for_tests() -> None:

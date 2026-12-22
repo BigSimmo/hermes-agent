@@ -18,7 +18,11 @@ from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.redact import redact_for_egress
-from agent.memory_patient_filter import is_supermemory_provider, mask_patient_details
+from agent.memory_patient_filter import (
+    is_enabled as patient_filter_is_enabled,
+    is_supermemory_provider,
+    screen_structured_patient_data,
+)
 
 from agent.memory_caller_scope import bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
 # Moved to agent.memory_context / agent.memory_manager_tools; still importable here because agent.memory_manager is a public
@@ -88,11 +92,12 @@ def _accepts_require_checkpoint(fn: Callable[..., Any]) -> bool:
 # -- Provider egress scrubbing -----------------------------------------------
 
 def _scrub(text: str, *, require_patient_filter: bool = False) -> str:
-    """The shared egress scrub. Like chat-platform and cron delivery it holds even when
+    """The shared secret egress scrub. Like chat-platform and cron delivery it holds even when
     ``security.redact_secrets`` is off (that setting governs local logs, not what leaves the agent)
-    and fails closed. Supermemory providers require ``HERMES_PATIENT_FILTER`` and fail closed
-    to ``[patient-filter-unavailable]`` when unset or blank (see ``agent.memory_patient_filter``)."""
-    return mask_patient_details(redact_for_egress(text), require_filter=require_patient_filter)
+    and fails closed. Structured patient screening runs as a whole-payload Pass 2 inside
+    ``_redact_for_provider`` (see ``agent.memory_patient_filter``)."""
+    del require_patient_filter
+    return redact_for_egress(text)
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
@@ -138,6 +143,9 @@ def _redact_for_provider(*values: Any, require_patient_filter: bool = False) -> 
     if learned:
         pattern = re.compile("|".join(re.escape(t) for t in sorted(learned, key=len, reverse=True)))
         scrubbed = [walk(v, lambda t: pattern.sub("[redacted]", t) if pattern.search(t) else t) for v in scrubbed]
+    if require_patient_filter or patient_filter_is_enabled():
+        screened = screen_structured_patient_data(scrubbed, require_filter=require_patient_filter)
+        scrubbed = list(screened) if isinstance(screened, (list, tuple)) else [screened]
     return scrubbed[0] if len(scrubbed) == 1 else tuple(scrubbed)
 
 

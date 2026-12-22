@@ -269,11 +269,28 @@ def test_supermemory_write_guard_masks_before_loopback_sink(tmp_path, monkeypatc
     filt = tmp_path / "sm_filter.py"
     filt.write_text(
         "PATIENT_MASK = '[patient details removed]'\n"
+        "def _mask(value):\n"
+        "    if isinstance(value, str):\n"
+        "        if 'Test Person' in value and 'Z9999999' in value:\n"
+        "            return value.replace('Test Person, UMRN Z9999999', PATIENT_MASK), True\n"
+        "        return value, False\n"
+        "    if isinstance(value, list):\n"
+        "        res = [_mask(x) for x in value]\n"
+        "        return [x for x, _ in res], any(c for _, c in res)\n"
+        "    if isinstance(value, tuple):\n"
+        "        res = [_mask(x) for x in value]\n"
+        "        return tuple(x for x, _ in res), any(c for _, c in res)\n"
+        "    if isinstance(value, dict):\n"
+        "        out, ch = {}, False\n"
+        "        for k, v in value.items():\n"
+        "            nv, nc = _mask(v)\n"
+        "            out[k] = nv\n"
+        "            ch = ch or nc\n"
+        "        return out, ch\n"
+        "    return value, False\n"
         "def redact_object_patient_data(value):\n"
-        "    text = str(value)\n"
-        "    if 'Test Person' in text and 'Z9999999' in text:\n"
-        "        return {'value': text.replace('Test Person, UMRN Z9999999', PATIENT_MASK), 'changed': True, 'blocked': False, 'reasons': ['umrn_and_name']}\n"
-        "    return {'value': value, 'changed': False, 'blocked': False, 'reasons': []}\n",
+        "    out, changed = _mask(value)\n"
+        "    return {'value': out, 'changed': changed, 'blocked': False, 'reasons': ['umrn_and_name'] if changed else []}\n",
         encoding="utf-8",
     )
     monkeypatch.setenv(mpf.ENV_VAR, str(filt))
@@ -389,13 +406,138 @@ def test_supermemory_write_guard_masks_before_loopback_sink(tmp_path, monkeypatc
                 assert mgr.flush_pending(timeout=5.0) is True
                 mgr.on_memory_write("add", "memory", data_text, {"media": data_img})
                 assert len(hits) == before + 2
+                expected_marker = "[unscreened data URI removed]" if env_path is not None else mpf.UNAVAILABLE
                 for body in hits[before:]:
                     assert "Test Person" not in body
                     assert "Z9999999" not in body
                     assert "iVBORw0KGgo" not in body
-                    assert "[unscreened data URI removed]" in body
+                    assert expected_marker in body
         finally:
             mgr.shutdown_all()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_supermemory_structured_split_identifiers_and_edge_cases(tmp_path, monkeypatch):
+    """Codex 7938209884: whole-object structured screening catches split identifiers across fields/rows/args."""
+    from agent import memory_manager as mm
+    from agent.memory_provider import MemoryProvider
+
+    struct_filt = tmp_path / "struct_filter.py"
+    struct_filt.write_text(
+        "import json\n"
+        "PATIENT_MASK = '[patient details removed]'\n"
+        "PATIENT_WRITE_TIER = 'paperclip_write'\n"
+        "def check_object_patient_data(value, tier='paperclip_write'):\n"
+        "    blob = json.dumps(value, default=str)\n"
+        "    has_name = 'Jane Test' in blob\n"
+        "    has_umrn = 'Z9999999' in blob\n"
+        "    return {'blocked': bool(has_name and has_umrn), 'reasons': ['umrn_and_name'] if (has_name and has_umrn) else []}\n"
+        "def redact_object_patient_data(value):\n"
+        "    chk = check_object_patient_data(value)\n"
+        "    if chk['blocked']:\n"
+        "        return {'value': value, 'changed': False, 'blocked': True, 'reasons': chk['reasons']}\n"
+        "    return {'value': value, 'changed': False, 'blocked': False, 'reasons': []}\n",
+        encoding="utf-8",
+    )
+    srv, mock_url, hits = _start_mock_server()
+    try:
+        class _NamedLoopbackAdapter(MemoryProvider):
+            def __init__(self, pname: str) -> None:
+                self._pname = pname
+
+            @property
+            def name(self) -> str:
+                return self._pname
+
+            def is_available(self) -> bool:
+                return True
+
+            def initialize(self, session_id: str, **kwargs) -> None:
+                return None
+
+            def get_tool_schemas(self):
+                return []
+
+            def handle_tool_call(self, tool_name: str, args, **kwargs) -> str:
+                return ""
+
+            def _post(self, payload: dict) -> None:
+                req = urllib.request.Request(
+                    mock_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                urllib.request.urlopen(req, timeout=5).read()
+
+            def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "", messages=None) -> None:
+                self._post({"op": "sync_turn", "user": user_content, "assistant": assistant_content, "messages": messages})
+
+            def on_memory_write(self, action: str, target: str, content: str, metadata=None) -> None:
+                self._post({"op": "on_memory_write", "action": action, "target": target, "content": content, "metadata": metadata})
+
+        monkeypatch.setenv(mpf.ENV_VAR, str(struct_filt))
+        mpf._reset_cache_for_tests()
+        mgr = mm.MemoryManager()
+        mgr.add_provider(_NamedLoopbackAdapter("supermemory"))
+        try:
+            # 1. Split sibling dict fields
+            mgr.on_memory_write("add", "memory", "meta record", {"patient_name": "Jane Test", "umrn": "Z9999999"})
+            # 2. Split transcript rows
+            mgr.sync_all(
+                "routine check",
+                "ack",
+                session_id="split-rows",
+                messages=[
+                    {"role": "user", "content": "Patient Jane Test"},
+                    {"role": "assistant", "content": "UMRN Z9999999"},
+                ],
+            )
+            # 3. Split sync_turn args (user_msg vs assistant_msg)
+            mgr.sync_all("Patient Jane Test", "UMRN Z9999999", session_id="split-args")
+            assert mgr.flush_pending(timeout=5.0) is True
+            assert len(hits) == 3
+            for body in hits:
+                assert "Z9999999" not in body
+                assert "Jane Test" not in body
+                assert "[patient details removed]" in body
+
+            # 4. Malformed filter returning {"blocked": False} without "value" fails closed.
+            no_val = tmp_path / "no_value_filter.py"
+            no_val.write_text(
+                "def redact_object_patient_data(value):\n"
+                "    return {'blocked': False}\n",
+                encoding="utf-8",
+            )
+            monkeypatch.setenv(mpf.ENV_VAR, str(no_val))
+            mpf._reset_cache_for_tests()
+            assert mpf.mask_patient_details("plain text") == mpf.UNAVAILABLE
+            before = len(hits)
+            mgr.on_memory_write("add", "memory", "plain text", {"k": "v"})
+            assert len(hits) == before + 1
+            assert "plain text" not in hits[-1]
+            assert mpf.UNAVAILABLE in hits[-1]
+        finally:
+            mgr.shutdown_all()
+
+        # 5. Provider alias "hermes-supermemory" with unset HERMES_PATIENT_FILTER fails closed.
+        assert mpf.is_supermemory_provider("hermes-supermemory") is True
+        monkeypatch.delenv(mpf.ENV_VAR, raising=False)
+        mpf._reset_cache_for_tests()
+        mgr_alias = mm.MemoryManager()
+        mgr_alias.add_provider(_NamedLoopbackAdapter("hermes-supermemory"))
+        try:
+            before = len(hits)
+            mgr_alias.on_memory_write("add", "memory", SYNTH_PATIENT, {"patient_name": "Jane Test", "umrn": "Z9999999"})
+            assert len(hits) == before + 1
+            assert "Z9999999" not in hits[-1]
+            assert "Jane Test" not in hits[-1]
+            assert "Test Person" not in hits[-1]
+            assert mpf.UNAVAILABLE in hits[-1]
+        finally:
+            mgr_alias.shutdown_all()
     finally:
         srv.shutdown()
         srv.server_close()

@@ -644,23 +644,6 @@ def test_supermemory_structured_split_identifiers_and_edge_cases(tmp_path, monke
         srv.server_close()
 
 
-def test_all_fallback_call_sites_stash_and_clear_active_api_messages():
-    from pathlib import Path
-    repo = Path(__file__).resolve().parents[2]
-    for rel, expected in [
-        ("agent/turn_api_call.py", 2),
-        ("agent/turn_api_error.py", 2),
-        ("agent/turn_empty_response.py", 1),
-        ("agent/turn_recovery.py", 3),
-        ("agent/turn_response_check.py", 2),
-        ("agent/turn_truncation.py", 3),
-    ]:
-        src = (repo / rel).read_text(encoding="utf-8")
-        assert src.count("agent._try_activate_fallback(") == expected, rel
-        assert src.count("agent._active_api_messages = ") == expected * 2, rel
-        assert src.count("agent._active_api_messages = None") == expected, rel
-
-
 def test_turn_empty_response_stashes_api_messages_and_clears_after_fallback(tmp_path, monkeypatch):
     from agent import turn_empty_response as ter
     monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))

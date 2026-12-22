@@ -3913,14 +3913,14 @@ def _plan_fallback_candidate(
 
 
 def _minimax_withheld(provider: Any, base_url: Any, model: Any, messages: Any, task: Optional[str]) -> bool:
-    """True when an auxiliary fallback would send patient data to MiniMax (fail closed)."""
+    """True when an auxiliary request would send patient data to MiniMax (fail closed)."""
     from agent.memory_patient_filter import check_messages_for_patient_data, is_minimax_target
 
     if not is_minimax_target(provider, str(base_url or ""), model):
         return False
     blocked, reason = check_messages_for_patient_data(messages)
     if blocked:
-        logger.warning("Auxiliary %s: stopped failover to MiniMax: %s", task or "call", reason)
+        logger.warning("Auxiliary %s: withheld from MiniMax: %s", task or "call", reason)
     return blocked
 
 
@@ -7410,10 +7410,12 @@ def _prepare_aux_request(
         if isinstance(client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) else None
     )
     request_provider = effective_provider or resolved_provider
-    # MiniMax reached only because the requested provider was unavailable is a failover.
-    failed = _aux_failover_origin(requested_route, main_runtime)
-    if failed and _minimax_withheld(
-            request_provider, getattr(client, "base_url", ""), final_model, messages, task):
+    # Every MiniMax request is screened, whether the route was selected or reached by falling back.
+    if _minimax_withheld(request_provider, getattr(client, "base_url", ""), final_model, messages, task):
+        failed = _aux_failover_origin(requested_route, main_runtime)
+        if not failed:
+            from agent.memory_patient_filter import check_messages_for_patient_data, minimax_direct_notice
+            raise AuxiliaryClientUnavailable(minimax_direct_notice(check_messages_for_patient_data(messages)[1]))
         client, final_model, request_provider = _allowed_unavailable_fallback(
             task, failed, requested_route in (None, "", "auto"), messages)
         if async_mode:

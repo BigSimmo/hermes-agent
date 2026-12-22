@@ -331,16 +331,30 @@ def inherit_failover_route(parent: Any, child: Any) -> None:
         child._init_failover_route = (str(getattr(child, "model", "")), str(getattr(child, "provider", "")))
 
 
-def failover_dispatch_block(agent: Any, messages: Any) -> str | None:
-    """Notice when ``agent`` is about to send patient data over a route it failed over to on MiniMax.
+def minimax_dispatch_block(agent: Any, messages: Any) -> str | None:
+    """Notice when ``agent`` is about to send patient data to MiniMax, however the route was chosen.
 
-    Screening at activation is not enough: a fallback stays bound through later tool rounds and,
-    during a primary cooldown, later turns. A MiniMax route the user selected is not a failover.
+    Checked per request: a route stays bound through later tool rounds and turns.
     """
-    if not _on_minimax_failover(agent):
+    if not _on_minimax(agent):
         return None
     blocked, reason = check_messages_for_patient_data(messages)
-    return minimax_notice_for_reason(reason) if blocked else None
+    if not blocked:
+        return None
+    if _on_minimax_failover(agent):
+        return minimax_notice_for_reason(reason)
+    return minimax_direct_notice(reason)
+
+
+def minimax_direct_notice(reason: str) -> str:
+    """Stop message for a MiniMax route the user or config selected."""
+    if reason == "conversation_unavailable":
+        why = "the conversation is unavailable or empty, so it could not be screened"
+    elif reason in ("patient_filter_unavailable", "patient_filter_error", "invalid_filter_result"):
+        why = "the patient filter is unavailable or returned an invalid verdict"
+    else:
+        why = "this conversation appears to contain patient details"
+    return f"Stopped request to MiniMax: {why}. Patient details are not permitted on MiniMax; select another model."
 
 
 def _reset_cache_for_tests() -> None:
@@ -357,7 +371,7 @@ def is_minimax_target(provider: str, base_url: str = "", model: str = "") -> boo
     if url and any(tok in url for tok in _MINIMAX_HOST_TOKENS):
         return True
     m = str(model or "").strip().lower()
-    return m.startswith("minimax")
+    return any(part.startswith("minimax") for part in m.split("/"))
 
 
 def _default_filter_path() -> str:

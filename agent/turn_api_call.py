@@ -243,9 +243,9 @@ def nous_rate_limit_guard(
             compression_attempts=compression_attempts, result=result,
         )
 
-    from agent.memory_patient_filter import failover_dispatch_block
+    from agent.memory_patient_filter import minimax_dispatch_block
 
-    notice = failover_dispatch_block(agent, api_messages)
+    notice = minimax_dispatch_block(agent, api_messages)
     if notice is not None:
         agent._buffer_diagnostic_status(notice)
         try:

@@ -800,10 +800,10 @@ def test_subagent_inherits_parent_minimax_failover_screen(tmp_path, monkeypatch)
     child, grandchild = types.SimpleNamespace(**route), types.SimpleNamespace(**route)
     mpf.inherit_failover_route(parent, child)
     mpf.inherit_failover_route(child, grandchild)
-    assert mpf.failover_dispatch_block(grandchild, patient) == mpf.MINIMAX_BLOCK_NOTICE
+    assert mpf.minimax_dispatch_block(grandchild, patient) == mpf.MINIMAX_BLOCK_NOTICE
     chosen = types.SimpleNamespace(**route)
     mpf.inherit_failover_route(types.SimpleNamespace(**route), chosen)
-    assert mpf.failover_dispatch_block(chosen, patient) is None
+    assert mpf.minimax_dispatch_block(chosen, patient) == mpf.minimax_direct_notice("paperclip_umrn_and_name")
 
 
 @pytest.mark.parametrize("config_provider", ["auto", "openai-codex"])
@@ -837,3 +837,31 @@ def test_auxiliary_unavailable_route_walks_past_withheld_minimax(later, tmp_path
     else:
         with pytest.raises(aux.AuxiliaryClientUnavailable):
             aux._allowed_unavailable_fallback("compression", "openai-codex", False, patient)
+
+
+@pytest.mark.parametrize("route", [
+    ("minimax", "https://api.minimax.io/v1", "MiniMax-M3"),
+    ("custom", "https://api.minimaxi.com/v1", "m"),
+    ("openrouter", "https://openrouter.ai/api/v1", "minimax/minimax-m2.7"),
+])
+def test_directly_selected_minimax_route_is_screened(route, tmp_path, monkeypatch):
+    from agent import auxiliary_client as aux
+
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    provider, url, model = route
+    agent = types.SimpleNamespace(provider=provider, base_url=url, model=model)
+    patient = [{"role": "user", "content": SYNTH_PATIENT}]
+    assert "Stopped request to MiniMax" in mpf.minimax_dispatch_block(agent, patient)
+    assert mpf.minimax_dispatch_block(agent, [{"role": "user", "content": SYNTH_CLEAN}]) is None
+    assert aux._minimax_withheld(provider, url, model, patient, "compression") is True
+
+
+def test_pinned_auxiliary_minimax_request_is_withheld(tmp_path, monkeypatch):
+    from agent import auxiliary_client as aux
+
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    client = types.SimpleNamespace(base_url="https://api.minimax.io/v1")
+    monkeypatch.setattr(aux, "_resolve_task_provider_model", lambda *a: ("minimax", "MiniMax-M3", None, None, None))
+    monkeypatch.setattr(aux, "_resolve_call_client", lambda *a, **kw: (client, "MiniMax-M3", "minimax", "minimax"))
+    with pytest.raises(aux.AuxiliaryClientUnavailable, match="Stopped request to MiniMax"):
+        aux.call_llm(task="title_generation", messages=[{"role": "user", "content": SYNTH_PATIENT}])

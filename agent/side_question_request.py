@@ -154,11 +154,9 @@ def _send(fork: Any, capture: SideQuestionCapture, prompt: str, audit: _Audit) -
         _plugin_user_context=None, moa_config=None, active_system_prompt=fork._cached_system_prompt,
         original_user_message=prompt, pending_moa_prepared_request=None, request_logger=logger,
     )
-    from agent.memory_patient_filter import failover_dispatch_block
+    from agent.memory_patient_filter import minimax_dispatch_block
 
-    # The fork inherits the parent's live route, so the parent's failover state decides.
-    parent = capture.parent_ref()
-    if parent is not None and failover_dispatch_block(parent, assembled.api_messages):
+    if minimax_dispatch_block(fork, assembled.api_messages):
         audit.outcome = "refused:patient_data"
         return None
     built = build_request_payload(

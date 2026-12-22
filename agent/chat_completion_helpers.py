@@ -2294,8 +2294,8 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
 
     try:
         api_messages = _iteration_summary_api_messages(agent, messages)
-        from agent.memory_patient_filter import failover_dispatch_block
-        blocked_notice = failover_dispatch_block(agent, api_messages)
+        from agent.memory_patient_filter import minimax_dispatch_block
+        blocked_notice = minimax_dispatch_block(agent, api_messages)
         if blocked_notice is not None:
             return blocked_notice
         build_attempt = _SUMMARY_ATTEMPT_BUILDERS.get(agent.api_mode, _chat_summary_attempt)

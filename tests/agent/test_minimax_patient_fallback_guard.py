@@ -161,3 +161,78 @@ def test_broken_configured_filter_fails_closed_on_minimax_failover(tmp_path, mon
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_missing_filter_without_env_fails_closed_on_minimax_failover(monkeypatch):
+    monkeypatch.delenv(mpf.ENV_VAR, raising=False)
+    monkeypatch.setattr(mpf, "_default_filter_path", lambda: "")
+    srv, mock_url, hits = _start_mock_server()
+    try:
+        fb = {"provider": "minimax-oauth", "model": "MiniMax-M3", "base_url": mock_url}
+        agent = _make_agent(fb)
+        agent._active_api_messages = [{"role": "user", "content": SYNTH_PATIENT}]
+        monkeypatch.setattr("agent.route_binding.bind_route_entry", lambda *a, **kw: pytest.fail("must not bind"))
+        monkeypatch.setattr(cch, "_fallback_chain_exhausted", lambda *a, **kw: False)
+        assert cch.try_activate_fallback(agent) is False
+        assert hits == []
+        assert any(mpf.MINIMAX_BLOCK_NOTICE in n for n in agent._notices)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_all_fallback_call_sites_stash_and_clear_active_api_messages():
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[2]
+    for rel, expected in [
+        ("agent/turn_api_call.py", 1),
+        ("agent/turn_api_error.py", 2),
+        ("agent/turn_empty_response.py", 1),
+        ("agent/turn_recovery.py", 3),
+        ("agent/turn_response_check.py", 2),
+        ("agent/turn_truncation.py", 3),
+    ]:
+        src = (repo / rel).read_text(encoding="utf-8")
+        assert src.count("agent._try_activate_fallback(") == expected, rel
+        assert src.count("agent._active_api_messages = ") == expected * 2, rel
+        assert src.count("agent._active_api_messages = None") == expected, rel
+
+
+def test_turn_empty_response_stashes_api_messages_and_clears_after_fallback(tmp_path, monkeypatch):
+    from agent import turn_empty_response as ter
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    seen = []
+    srv, mock_url, hits = _start_mock_server()
+    try:
+        fb = {"provider": "minimax-oauth", "model": "MiniMax-M3", "base_url": mock_url}
+        agent = _make_agent(fb)
+        agent._empty_content_retries = 3
+        agent._thinking_prefill_retries = 0
+        agent._current_streamed_assistant_text = ""
+        agent._has_content_after_think_block = lambda s: False
+        agent._strip_think_blocks = lambda s: s or ""
+        agent._extract_reasoning = lambda *a, **kw: ""
+        agent._drop_trailing_empty_response_scaffolding = lambda *a, **kw: None
+        agent._try_activate_fallback = lambda **kw: (seen.append(agent._active_api_messages), cch.try_activate_fallback(agent, **kw))[1]
+        agent._persist_session = lambda *a, **kw: None
+        agent._build_assistant_message = lambda *a, **kw: {"role": "assistant", "content": ""}
+        monkeypatch.setattr(ter, "_retry_empty", lambda *a, **kw: (None, None, True))
+        monkeypatch.setattr("agent.route_binding.bind_route_entry", lambda *a, **kw: pytest.fail("must not bind"))
+        monkeypatch.setattr(cch, "_fallback_chain_exhausted", lambda *a, **kw: False)
+        assistant_msg = types.SimpleNamespace(content="", tool_calls=None, reasoning=None, reasoning_content=None, reasoning_details=None)
+        resp = types.SimpleNamespace(choices=[types.SimpleNamespace(message=assistant_msg, finish_reason="stop")])
+        api_msgs = [{"role": "user", "content": SYNTH_PATIENT}]
+        verdict = ter.recover_empty_response(
+            agent, assistant_msg, resp, "stop",
+            final_response="", messages=[], api_messages=api_msgs, conversation_history=[],
+            active_system_prompt="", api_call_count=1, turn_exit_reason=None,
+            preflight_compression_blocked=False,
+        )
+        assert verdict is not None
+        assert seen == [api_msgs]
+        assert hits == []
+        assert agent._active_api_messages is None
+        assert any(mpf.MINIMAX_BLOCK_NOTICE in n for n in agent._notices)
+    finally:
+        srv.shutdown()
+        srv.server_close()

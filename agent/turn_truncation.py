@@ -284,7 +284,12 @@ def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[Tru
         force=True, diagnostic=True,
     )
     agent._emit_diagnostic_status("Content filter terminated stream; switching to fallback...")
-    if agent._try_activate_fallback():
+    try:
+        agent._active_api_messages = st.messages
+        _fb_ok = agent._try_activate_fallback()
+    finally:
+        agent._active_api_messages = None
+    if _fb_ok:
         # Roll partial content back to the last clean turn so the fallback gets a
         # coherent continuation point; unmark survivors (their text left the partial).
         if st.truncated_response_parts:
@@ -635,7 +640,12 @@ def continue_codex_incomplete(
             agent._emit_interim_assistant_message(interim_msg)
 
     if reasoning_only and streak >= 3:
-        if agent._try_activate_fallback(reason=FailoverReason.incomplete_response):
+        try:
+            agent._active_api_messages = messages
+            _fb_ok = agent._try_activate_fallback(reason=FailoverReason.incomplete_response)
+        finally:
+            agent._active_api_messages = None
+        if _fb_ok:
             # The trigger may have consumed the turn budget; without a grace call the loop
             # exits before the fallback is ever asked.
             if api_call_count >= agent.max_iterations or agent.iteration_budget.remaining <= 0:
@@ -750,7 +760,12 @@ def handle_content_policy_refusal(
 
     if agent._has_pending_fallback():
         agent._buffer_diagnostic_status("⚠️ Model declined to respond (safety refusal) — trying fallback...")
-    if agent._try_activate_fallback():
+    try:
+        agent._active_api_messages = api_messages
+        _fb_ok = agent._try_activate_fallback()
+    finally:
+        agent._active_api_messages = None
+    if _fb_ok:
         active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
         return RefusalVerdict("break", None, active_system_prompt)
 

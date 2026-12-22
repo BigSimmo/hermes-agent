@@ -1746,7 +1746,11 @@ def activate_codex_app_server_fallback(agent: Any, result: dict[str, Any]) -> bo
         return False
     agent._buffer_diagnostic_status(
         _eager_fallback_status(classified, classified.reason == FailoverReason.upstream_rate_limit, False))
-    return bool(agent._try_activate_fallback(reason=classified.reason))
+    try:
+        agent._active_api_messages = result.get("messages") or getattr(agent, "_session_messages", None) or []
+        return bool(agent._try_activate_fallback(reason=classified.reason))
+    finally:
+        agent._active_api_messages = None
 
 
 def _is_genuine_nous_rate_limit(agent: Any, api_error: Exception, error_context: Any, classified: Any = None) -> bool:
@@ -1925,7 +1929,12 @@ def route_classified_error(
         if not pool_may_recover:
             agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
             reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
-            if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
+            try:
+                agent._active_api_messages = api_messages
+                _fb_ok = agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at)
+            finally:
+                agent._active_api_messages = None
+            if _fb_ok:
                 return _fallback_break()
 
     # A 401/403 surviving credential refresh means a broken credential or endpoint:
@@ -1940,7 +1949,12 @@ def route_classified_error(
             "🔐 Authentication failed and could not be refreshed — "
             "switching to fallback provider..."
         )
-        if agent._try_activate_fallback(reason=classified.reason):
+        try:
+            agent._active_api_messages = api_messages
+            _fb_ok = agent._try_activate_fallback(reason=classified.reason)
+        finally:
+            agent._active_api_messages = None
+        if _fb_ok:
             return _fallback_break()
 
     # Nous Portal: a genuine account-level 429 is recorded to a shared file so ALL

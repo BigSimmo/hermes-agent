@@ -294,7 +294,12 @@ def recover_empty_response(
             agent._empty_content_retries, agent.model, agent.provider,
         )
         agent._buffer_diagnostic_status("⚠️ Model returning empty responses — " "switching to fallback provider...")
-        if agent._try_activate_fallback():
+        try:
+            agent._active_api_messages = api_messages
+            _fb_ok = agent._try_activate_fallback()
+        finally:
+            agent._active_api_messages = None
+        if _fb_ok:
             active_system_prompt = _sync_failover_system_message(agent, api_messages, active_system_prompt)
             agent._empty_content_retries = 0
             agent._buffer_diagnostic_status(f"↻ Switched to fallback: {agent.model} " f"({agent.provider})")

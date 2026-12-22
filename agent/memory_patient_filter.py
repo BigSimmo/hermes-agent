@@ -100,13 +100,13 @@ def _default_filter_path() -> str:
 def check_messages_for_patient_data(messages: Any) -> tuple[bool, str]:
     """Return ``(blocked, reason)`` for a conversation message list before MiniMax failover.
 
-    Uses ``HERMES_PATIENT_FILTER`` when set (failing closed if broken), or auto-discovers the local
-    ``ai-rules/patient_filter.py`` when installed. Never logs or returns message text.
+    Fails closed for MiniMax targets whenever no patient filter is available/loadable or errors,
+    so a host without ``HERMES_PATIENT_FILTER`` or local ``ai-rules/patient_filter.py`` can never
+    fail over a potentially patient-bearing conversation to MiniMax. Never logs message text.
     """
-    env_set = bool(os.environ.get(ENV_VAR, "").strip())
     path = _default_filter_path()
     if not path:
-        return (True, "patient_filter_unavailable") if env_set else (False, "filter_not_installed")
+        return True, "patient_filter_unavailable"
     module = _load(path)
     if isinstance(module, Exception):
         return True, "patient_filter_unavailable"

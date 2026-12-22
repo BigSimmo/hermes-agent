@@ -284,7 +284,12 @@ def retry_invalid_response(
     # Eager fallback: empty/malformed responses often mean rate limiting.
     if agent._fallback_index < len(agent._fallback_chain):
         agent._buffer_diagnostic_status("⚠️ Empty/malformed response — switching to fallback...")
-    if agent._try_activate_fallback():
+    try:
+        agent._active_api_messages = api_messages
+        _fb_ok = agent._try_activate_fallback()
+    finally:
+        agent._active_api_messages = None
+    if _fb_ok:
         active_system_prompt = _arm_fallback_restart(
             agent, api_messages, active_system_prompt, _retry)
         retry_count = 0
@@ -302,7 +307,12 @@ def retry_invalid_response(
     if retry_count >= max_retries:
         if agent._has_pending_fallback():
             agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) for invalid responses — trying fallback...")
-        if agent._try_activate_fallback():
+        try:
+            agent._active_api_messages = api_messages
+            _fb_ok = agent._try_activate_fallback()
+        finally:
+            agent._active_api_messages = None
+        if _fb_ok:
             active_system_prompt = _arm_fallback_restart(
                 agent, api_messages, active_system_prompt, _retry)
             retry_count = 0

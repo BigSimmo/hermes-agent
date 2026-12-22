@@ -267,8 +267,12 @@ def nous_rate_limit_guard(
                     _nous_msg = f"Your Nous account has hit its rate limit; it resets in {reset}."
                 agent._buffer_vprint(f"⏳ {_nous_msg} Trying fallback...")
                 agent._buffer_diagnostic_status(f"⏳ {_nous_msg}")
-                agent._active_api_messages = api_messages
-                if agent._try_activate_fallback():
+                try:
+                    agent._active_api_messages = api_messages
+                    _fb_ok = agent._try_activate_fallback()
+                finally:
+                    agent._active_api_messages = None
+                if _fb_ok:
                     active_system_prompt = _arm_fallback_restart(
                         agent, api_messages, active_system_prompt, _retry)
                     retry_count = 0

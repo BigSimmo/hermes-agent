@@ -30,9 +30,9 @@ _EMBEDDED_FALLBACK_SPEC: dict[str, Any] = {
     'schema_version': '2.0.0',
     's1a_umrn_slot': {
         's1a_calibrated': True,
-        'umrn_regex': r'\b(?:UMRN\s*(?:(?:no\.?|number|#)\s*)?(?:[:#-]\s*)?)?(?:[G-Z]\d{7}\b|[A-F]\d{7}\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b))',
+        'umrn_regex': r'\b(?:UMRN\s*(?:(?:no\.?|number|#)\s*)?(?:[:#-]\s*)?)?(?:[G-Z]\d{7}\b|[A-F]\d{7}\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b)|(?<![0-9A-Za-z]-)(?!S-1-\d{1,2}-)[A-Z](?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]{1,3}(?!\d[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]\d{3}[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]\d{3}\b)\d(?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]?\d){6}|\d{3}[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]\d{4})\b(?![ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]?\d|-[0-9A-Fa-f]{4}))',
         'umrn_flags': 'i',
-        'labelled_umrn_regex': r'\b(?:UMRN|MRN|URN)\s*(?:(?:no\.?|number|#)\s*)?(?:[:#-]\s*)?[A-Z]?\d{6,8}\b',
+        'labelled_umrn_regex': r'\b(?:UMRN|MRN|URN)(?:\\?["\x27])?\s*(?:(?:no\.?|number|#)\s*)?(?:[:#-]\s*(?:\\?["\x27])?)?(?:[A-Z][ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]{0,3})?(?!\d{4}[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]{1,3}\d{2}[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]{1,3}\d{2}\b)\d(?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]{0,3}\d){5,7}\b',
         'labelled_umrn_flags': 'i',
         'patient_name_regex': (
             r"(?:\b(?:[Pp]atient|PATIENT|[Pp]t|PT)\s+[A-Z][a-z'’-]{1,24}(?:\s+[A-Z][a-z'’-]{1,24}){1,2}\b|\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Ss]urname|SURNAME|"
@@ -172,6 +172,9 @@ _EXPLICIT_CLINICAL_KEY_RE = re.compile(
     r'medicare(?:_?number)?|ihi|ndis|dva|mha(?:_?(?:ref|order|id|no|number))?)$',
     re.IGNORECASE,
 )
+# Number fields the core filter reads by label ({'tfn': '...'}); medicare and medicare_number are labelled above.
+_TFN_KEY_RE = re.compile(r'tax[ _-]?file[ _-]?(?:number|num|no)|tfn', re.I)
+_MEDICARE_CARD_KEY_RE = re.compile(r'medicare(?:[ _-]?card(?:[ _-]?(?:number|num|no|id))?|[ _-]?(?:number|num|no|id))', re.I)
 _PATIENT_SCOPED_NAME_RE = re.compile(r'^(?:full[_. ]?)?name$', re.I)
 _SYNTHETIC_FIXTURE_PATH = r'(?:\.test\.[^/.\s]+$|(?:^|/)(?:tests|fixtures)/[^/].*)'
 
@@ -179,10 +182,15 @@ _SYNTHETIC_FIXTURE_PATH = r'(?:\.test\.[^/.\s]+$|(?:^|/)(?:tests|fixtures)/[^/].
 def _format_clinical_leaf(key_path: list[str], key: str, value: str) -> str:
     # A secret held under a secret-named key ({"password": "..."}) is read as an assignment so the core filter sees it.
     if isinstance(key, str) and _SECRET_KEY_RE.fullmatch(key):
-        return f'{key}={json.dumps(str(value), ensure_ascii=False)}'
+        # The raw value follows on its own line so the other checks (tokens, cards, IDs) still see it unescaped.
+        return f'{key}={json.dumps(str(value), ensure_ascii=False)}\n{value}'
     patient_scope = any(part.lower() in ('patient', 'patients', 'client', 'pt') for part in key_path[:-1])
     if patient_scope and _PATIENT_SCOPED_NAME_RE.fullmatch(key):
         return f'patient name: {value}'
+    if _TFN_KEY_RE.fullmatch(key):
+        return f'TFN: {value.strip()}'
+    if _MEDICARE_CARD_KEY_RE.fullmatch(key):
+        return f'medicare: {value.strip()}'
     if not _EXPLICIT_CLINICAL_KEY_RE.fullmatch(key):
         return value
     label = re.sub(r'([a-z])([A-Z])', r'\1 \2', key).replace('_', ' ').replace('.', ' ')
@@ -409,7 +417,7 @@ def core_filter_strict(env: Any = None) -> bool:
 _A = re.ASCII
 _CORE_PLACEHOLDER_RE = re.compile(
     r'(?:\[REDACTED(?::[^\]]+)?\]|\[[^\]]*removed\]|<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%'
-    r'|(?:your|example|placeholder|replace|insert|changeme|redacted|dummy|sample|fake|test)(?:[-_ ].*)?|password|passwd|token|api[-_]?key|secret|xxx+|\*+|\.+|•+)',
+    r'|(?:your|example|placeholder|replace|insert|changeme|redacted|dummy|sample|fake|test)(?:[-_ ].*)?|password|passphrase|passwd|passcode|pin|token|api[-_]?key|secret|xxx+|\*+|\.+|•+)',
     re.I,
 )
 _CORE_REFERENCE_VALUE_RE = re.compile(
@@ -441,18 +449,40 @@ _CORE_URL_PASSWORD_TAIL_RE = re.compile(r'://[^\s/@:<>"\'`]*:([^\s/@<>"\'`]+)@',
 # r'\b((?:[A-Za-z][A-Za-z0-9]*[_-])*(?:<secret word>))["\']?\s*[:=]\s*(<value>)' with re.I | re.A.
 _CORE_ASSIGN_WORD_RE = re.compile(
     r'(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token'
-    r'|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key)',
+    r'|token|password|pass[_-]?phrase|passwd|pwd|secret|client[_-]?secret|private[_-]?key)',
     re.I | _A,
 )
 _CORE_ASSIGN_WORD_MAX = 17  # the longest secret word ("secret_access_key")
 _CORE_ASSIGN_NAME_RUN_RE = re.compile(r'[A-Za-z0-9_-]+', _A)
 _CORE_ASSIGN_TAIL_RE = re.compile(
-    r'["\']?\s*[:=]\s*("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|[^\s,;"\'`<>]+)', re.I | _A,
+    r'(?:\\?["\'])?[\s\u00a0\u2000-\u200a\u202f\u3000]*[:=][\s\u00a0\u2000-\u200a\u202f\u3000]*(\\"[^"\\\n]*\\"|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"\'`<>]|\Z))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"\'`<>]+)', re.I | _A,
 )
-_CORE_CLI_SECRET_RE = re.compile(
-    r'--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)'
-    r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|[^\s,;"\'`<>]+)',
+_CORE_AUTH_BEARER_RE = re.compile(r'\bAuthorization["\']?[ \t]*[:=][ \t]*["\']?Bearer[ \t]+["\']?([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])["\']?', re.I | _A)
+_CORE_PROSE_PASSWORD_RE = re.compile(
+    r'\b(?:password|pass[ _-]?phrase|passwd|pwd)[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)'
+    r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"\'`<>]|\Z))|(?!password\b|pass[ _-]?phrase\b|passwd\b|pwd\b)[^\s\u00a0\u2000-\u200a\u202f\u3000,;"\'`<>]+)',
     re.I | _A,
+)
+_CORE_PASSCODE_PIN_RE = re.compile(
+    r'(?<![A-Za-z0-9])(passcode|pin(?:[ \t]+(?:code|number|no\.?))?)(?:[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)|(?:\\?["\'])?[ \t]*([:=])[ \t]*|[ \t]*#[ \t]*(?:([:=])[ \t]*)?)'
+    r'(\\"[^"\\\n]*\\"|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"\'`<>]|\Z))|(?!passcode\b|pin\b)(?:\d+(?=[ \t]*\}(?:[\s,;}\]"\'`<>]|\Z))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"\'`<>]+))',
+    re.I | _A,
+)
+_CORE_PASSCODE_PIN_PREFIX_RE = re.compile(r'\b(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){1,4}\Z', _A)
+_CORE_CLI_SECRET_RE = re.compile(
+    r'--(?:password|pass[-_]?phrase|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:[\s\u00a0\u2000-\u200a\u202f\u3000]*=[\s\u00a0\u2000-\u200a\u202f\u3000]*|[\s\u00a0\u2000-\u200a\u202f\u3000]+)'
+    r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"\'`<>]|\Z))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"\'`<>]+)',
+    re.I | _A,
+)
+_CORE_PROSE_NOT_SECRET_RE = re.compile(
+    r'(?:required|optional|mandatory|incorrect|correct|invalid|valid|expired|expiring|missing|empty|blank|hidden|masked|redacted|encrypted|decrypted|hashed|salted|stored|saved|cached|loaded|changed|unchanged|updated|rotated|reset|deleted|removed|cleared|created|checked|verified|validated|accepted|rejected|blocked|allowed|disabled|enabled|locked|unlocked|active|inactive|forgotten|compromised|deprecated|supported|unsupported|configured|unconfigured|generated|protected|unprotected|provided|supplied|specified|expected|received|returned|selected|attached|included|excluded|replaced|restored|remembered|recognized|recognised|documented|restricted|recommended|established|maintained|accessible|acceptable|available|unavailable|different|identical|forbidden|permitted|submitted|confirmed|completed|cancelled|canceled|processed|displayed|preserved|overridden|inherited|associated|registered|provisioned|authorized|authorised|authenticated|automatically|currently|previously|temporary|permanent|sensitive|confidential|plaintext|cleartext|something|everything|anything|nothing|neither|another|already|default|present|visible|readable|writable|undefined|unknown|hardcoded|working|failing|running|waiting|loading|pending|passing|testing|checking|matching|blocking|masking|sending|storing|reading|writing|leaking|sharing|keeping|holding|setting|getting|broken|failed|leaked|copied|pasted|public|private|static|manual|normal|simple|unique|custom|global|remote|secure|unsafe|strong|medium|always|before|behind|within|inside|without|through|between|against|because|instead|needed|wanted|shared|synced|logged|passed|1password|case-sensitive|read-only|one-time|non-empty|auto-generated|user-defined|pre-shared|hard-coded|two-factor|multi-factor|client-side|server-side|short-lived|long-lived|single-use|self-service|well-formed|\d+-(?:bit|char|character|digit|word|byte|day|hour|min|minute|month|year)s?)',
+    re.I | _A,
+)
+# Hyphenated descriptions ("user-supplied", "bcrypt-hashed", "operator-only"): a known describing word on each side.
+# Read only in an unquoted "password is ..." sentence, never after ":" or "=". Any other hyphenated value is a secret.
+_CORE_PROSE_COMPOUND_RE = re.compile(
+    r'(?:user|client|server|system|admin|operator|owner|developer|vendor|customer|tenant|staff|team|host|app|application|service|platform|machine|browser|device|account|environment|session|project|site|vault|keychain|auto|automatically|randomly|pre|well|self|securely|externally|internally|centrally|manually|previously|properly|poorly|non|bcrypt|scrypt|argon2(?:id|i|d)?|pbkdf2|sha-?\d{1,3}|md5)-(?:hashed|salted|encrypted|protected|generated|supplied|provided|defined|specified|configured|managed|controlled|stored|rotated|issued|assigned|chosen|created|derived|dependent|specific|only)',
+    _A,
 )
 _CORE_NOT_SECRET_NAME_RE = re.compile(r'(?:^|[_-])(?:page|next|prev|previous|cursor|continuation|sync|resume|csrf|xsrf|max|min|num|count)[_-]?token$', re.I | _A)
 _CORE_CARD_RE = re.compile(
@@ -462,9 +492,19 @@ _CORE_ACCOUNT_RE = re.compile(r'\b(?:bank\s+)?(?:account|acct|a/c)\s*(?:no\.?|nu
 _CORE_IBAN_RE = re.compile(r'\bIBAN\s*(?:[:#-]\s*)?[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b', re.I | _A)
 _CORE_TFN_RE = re.compile(r'\b(?:TFN|tax\s+file\s+(?:no\.?|num(?:ber)?|#))\s*(?:is\s+)?(?:[:#-]\s*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}\b', re.I | _A)
 _CORE_MEDICARE_RE = re.compile(r'\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?\b', re.I | _A)
+# The same two numbers as a JSON key and value (`"tfn":"..."`, `"medicareNumber": 2...`), plain or escaped. Whole keys
+# only, so ids, counts and item codes under other names (`medicare_item`, `tfn_valid`) pass. The key's two quotes must
+# be the same kind, and both plain or both escaped: in `"note \"tfn":` the first belongs to another key's text. A list is taken whole
+# when any item is such a number, so masking it leaves nothing behind.
+_CORE_TFN_JSON_RE = re.compile(r"""(?:(?<=")(?<!\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))"|(?<=')(?<!\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))'|(?<=\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\"|(?<=\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\')[\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*:[\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*(?:\\?["'][\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}(?![\dA-Za-z.-])""", re.I | _A)
+_CORE_MEDICARE_JSON_RE = re.compile(r"""(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')[\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*:[\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*(?:\\?["'][\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?(?![\dA-Za-z.-])""", re.I | _A)
+_CORE_TFN_JSON_LIST_RE = re.compile(r"""(?:(?<=")(?<!\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))"|(?<=')(?<!\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))'|(?<=\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\"|(?<=\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\')[\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*:[\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*\[""", re.I | _A)
+_CORE_MEDICARE_JSON_LIST_RE = re.compile(r"""(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')[\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*:[\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*\[""", re.I | _A)
+_CORE_TFN_ITEM_RE = re.compile(r"""[\[,][\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*(?:\\?["'][\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}(?![\dA-Za-z.-])""", re.I | _A)
+_CORE_MEDICARE_ITEM_RE = re.compile(r"""[\[,][\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*(?:\\?["'][\s\u00a0\u2000-\u200a\u202f\u205f\u3000\ufeff]*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?(?![\dA-Za-z.-])""", re.I | _A)
 _CORE_PASSPORT_RE = re.compile(r'\bpassport(?:\s*(?:no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[A-Z]{1,2}\d{6,8}\b', re.I | _A)
 _SECRET_KEY_RE = re.compile(
-    r'(?:[A-Za-z0-9]+[_-])*(?:password|passwd|secret|client[_-]?secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|bearer)',
+    r'(?:[A-Za-z0-9]+[_-])*(?:password|pass[_-]?phrase|passcode|pin|passwd|secret|client[_-]?secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|bearer|authorization)',
     re.I | _A,
 )
 
@@ -489,6 +529,41 @@ def _is_secret_value(val: str, min_len: int) -> bool:
     )
 
 
+def _strip_trailing_prose_punct(val: str, quoted: bool) -> str:
+    if quoted or _CORE_PLACEHOLDER_RE.fullmatch(val):
+        return val
+    clean = re.sub(r'[.,;:?]+$', '', val)
+    if clean.startswith('(') and clean.endswith(')'):
+        clean = clean[1:-1]
+    elif '(' not in clean:
+        clean = re.sub(r'\)+$', '', clean)
+    return clean
+
+
+def _is_prose_password_value(has_delim: bool, raw_val: str) -> bool:
+    quoted = len(raw_val) >= 2 and ((raw_val[0] == raw_val[-1] == '"') or (raw_val[0] == raw_val[-1] == "'"))
+    clean = _strip_trailing_prose_punct(_unquote(raw_val), quoted)
+    if not _is_secret_value(clean, 6) or _CORE_PROSE_NOT_SECRET_RE.fullmatch(clean):
+        return False
+    if has_delim or quoted:
+        return True
+    if _CORE_PROSE_COMPOUND_RE.fullmatch(clean):
+        return False
+    return bool(re.search(r'[^A-Za-z]', clean) or re.search(r'[a-z][A-Z]', clean))
+
+
+def _is_passcode_pin_value(label: str, has_delim: bool, raw_val: str) -> bool:
+    quoted = len(raw_val) >= 2 and ((raw_val[0] == raw_val[-1] == '"') or (raw_val[0] == raw_val[-1] == "'"))
+    clean = _strip_trailing_prose_punct(_unquote(raw_val), quoted)
+    if not _is_secret_value(clean, 4):
+        return False
+    if re.fullmatch(r'(?:\d{4,}|\d{3,4}-\d{3,4})', clean, _A):
+        return True
+    if label.lower() == 'passcode':
+        return _is_prose_password_value(has_delim, raw_val)
+    return False
+
+
 def _luhn_ok(digits: str) -> bool:
     total = 0
     dbl = False
@@ -501,6 +576,48 @@ def _luhn_ok(digits: str) -> bool:
         total += d
         dbl = not dbl
     return len(digits) >= 13 and total % 10 == 0
+
+
+# Where a JSON list ends: at its own closing bracket, past any nested list or object, reading only outside a quoted string. A string closes at the same kind of
+# quote at the same level of escaping. One with no end (a stray apostrophe in prose), or a very long one, is not
+# treated as a string, so the list then ends at the first bracket or brace of any kind.
+_CORE_LIST_TOKEN_RE = re.compile(r"""(\\*)(["'])|[\[\]{}]""")
+_CORE_LIST_STRING_MAX = 10000
+
+
+def _json_list_end(text: str, start: int) -> int:
+    quote = ''
+    level = opened = depth = 0
+    first_bracket = -1
+    for m in _CORE_LIST_TOKEN_RE.finditer(text, start):
+        if quote and m.start() - opened > _CORE_LIST_STRING_MAX:
+            break
+        if not m.group(2):
+            if not quote:
+                if m.group(0) in '[{':
+                    depth += 1
+                elif depth:
+                    depth -= 1
+                else:
+                    return m.start()
+            elif first_bracket < 0:
+                first_bracket = m.start()
+        elif not quote:
+            quote, level, opened, first_bracket = m.group(2), len(m.group(1)), m.start(), -1
+        elif m.group(2) == quote and len(m.group(1)) % (2 * (level + 1)) == level:
+            quote = ''
+    return first_bracket if quote and first_bracket >= 0 else len(text)
+
+
+def _json_list_spans(key_re: re.Pattern[str], item_re: re.Pattern[str], text: str) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    m = key_re.search(text)
+    while m:
+        end = _json_list_end(text, m.end())
+        if item_re.search(text[m.end() - 1:end]):
+            out.append((m.start(), end))
+        m = key_re.search(text, end)
+    return out
 
 
 def _match_spans(regex: re.Pattern[str], text: str, keep=lambda m: True) -> list[tuple[int, int]]:
@@ -637,6 +754,26 @@ def _hit_spans(hits: list[_Hit], keep=lambda m: True) -> list[tuple[int, int]]:
     return [(h.start(), h.end()) for h in hits if h.end() > h.start() and keep(h)]
 
 
+def _unescape_json_quoted(val: str) -> str:
+    # A value inside escaped JSON text (\"4821\") is read as the plain quoted value ("4821").
+    return '"' + val[2:-2] + '"' if val.startswith('\\"') else val
+
+
+def _passcode_pin_spans(text: str) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for m in _CORE_PASSCODE_PIN_RE.finditer(text):
+        if m.end() <= m.start() or not _is_passcode_pin_value(m.group(1), bool(m.group(2) or m.group(3) or m.group(4)), _unescape_json_quoted(m.group(5))):
+            continue
+        start = m.start()
+        if start > 0 and text[start - 1] in ('_', '-'):
+            window_start = max(0, start - 132)
+            pm = _CORE_PASSCODE_PIN_PREFIX_RE.search(text[window_start:start])
+            if pm:
+                start = window_start + pm.start()
+        out.append((start, m.end()))
+    return out
+
+
 def find_core_spans(text: str) -> dict[str, list[tuple[int, int]]]:
     """Spans of core (non-patient) content by reason. Patient names and numbers are handled by the tiers."""
     out: dict[str, list[tuple[int, int]]] = {}
@@ -653,13 +790,18 @@ def find_core_spans(text: str) -> dict[str, list[tuple[int, int]]]:
         + _match_spans(_CORE_JWT_RE, text)
         + _match_spans(_CORE_BEARER_RE, text, lambda m: _is_secret_value(m.group(1), 16))
         + _hit_spans(_url_password_matches(text), lambda m: _is_secret_value(m.group(1), 3))
-        + _hit_spans(_assign_matches(text), lambda m: not _CORE_NOT_SECRET_NAME_RE.search(m.group(1)) and _is_secret_value(_unquote(m.group(2)), 8))
+        + _hit_spans(_assign_matches(text), lambda m: not _CORE_NOT_SECRET_NAME_RE.search(m.group(1)) and _is_secret_value(_unquote(_unescape_json_quoted(m.group(2))), 8))
+        + _match_spans(_CORE_AUTH_BEARER_RE, text, lambda m: _is_secret_value(m.group(1), 8))
+        + _match_spans(_CORE_PROSE_PASSWORD_RE, text, lambda m: _is_prose_password_value(bool(m.group(1)), m.group(2)))
+        + _passcode_pin_spans(text)
         + _match_spans(_CORE_CLI_SECRET_RE, text, lambda m: not _unquote(m.group(1)).startswith('-') and _is_secret_value(_unquote(m.group(1)), 6))
     ))
     add(CORE_REASONS['card'], _match_spans(_CORE_CARD_RE, text, lambda m: _luhn_ok(re.sub(r'\D', '', m.group(0)))))
     add(CORE_REASONS['bank'], _match_spans(_CORE_BSB_RE, text) + _match_spans(_CORE_ACCOUNT_RE, text) + _match_spans(_CORE_IBAN_RE, text))
-    add(CORE_REASONS['tfn'], _match_spans(_CORE_TFN_RE, text))
-    add(CORE_REASONS['medicare'], _match_spans(_CORE_MEDICARE_RE, text))
+    add(CORE_REASONS['tfn'], _match_spans(_CORE_TFN_RE, text) + _match_spans(_CORE_TFN_JSON_RE, text)
+        + _json_list_spans(_CORE_TFN_JSON_LIST_RE, _CORE_TFN_ITEM_RE, text))
+    add(CORE_REASONS['medicare'], _match_spans(_CORE_MEDICARE_RE, text) + _match_spans(_CORE_MEDICARE_JSON_RE, text)
+        + _json_list_spans(_CORE_MEDICARE_JSON_LIST_RE, _CORE_MEDICARE_ITEM_RE, text))
     add(CORE_REASONS['passport'], _match_spans(_CORE_PASSPORT_RE, text))
     return out
 
@@ -1338,7 +1480,7 @@ def redact_object_patient_data(
         out = _map_strings(
             out,
             lambda s, k: replacement
-            if (_IDENTIFIER_KEY_RE.match(k or '') and re.search(r'\d{5,}', s)) or (_NAME_KEY_RE.match(k or '') and s.strip())
+            if (_IDENTIFIER_KEY_RE.match(k or '') and re.search(r'\d(?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]?\d){4,}', s)) or (_NAME_KEY_RE.match(k or '') and s.strip())
             else _mask_identifiers(s, c, replacement),
         )
         res = check_object_patient_data(out, tier=tier, spec=resolved_spec)

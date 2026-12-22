@@ -18,9 +18,9 @@ from agent import outbound_guard
 from agent.outbound_guard import WITHHELD_NOTICE, StreamGuard, guard_text
 
 VENDOR = Path(outbound_guard.__file__).resolve().parent / "vendor" / "ai_rules"
-# Pinned to BigSimmo/ai-rules main @ 6dc4092c04e2c3c8aec73655b76fed8ec9ea394d (see PROVENANCE.md).
-PIN_FILTER_SHA256 = "3a0eece8a45b9b5821a97fd98324ccdaac7b1e2ba798981a7942f1f2627d3b72"
-PIN_SPEC_SHA256 = "31f6458dc04bc45da55423ab412369f030a77b85d386749b37b94364c8f6ab27"
+# Pinned to BigSimmo/ai-rules main @ 75ad3fbf9b3906ec973a0ad6a2ca5e025a13c10e (see PROVENANCE.md).
+PIN_FILTER_SHA256 = "2aaa7a45a8f01271ccc971d563c7fea07ee8ce3e97989b692df5c0cd1b4061f2"
+PIN_SPEC_SHA256 = "bbb74d24426c08d6800c1ac0cd73a76d0dbc5431263fbd8fc0511e946f825742"
 
 CLEAN = "The ward round is at nine and bed 4 is free."
 NAME = "Jo" + "hn Sm" + "ith"  # synthetic, assembled at run time
@@ -61,7 +61,7 @@ def filter_raises(monkeypatch):
 def test_vendored_filter_is_pinned_byte_for_byte():
     assert hashlib.sha256((VENDOR / "patient_filter.py").read_bytes()).hexdigest() == PIN_FILTER_SHA256
     assert hashlib.sha256((VENDOR / "sensitive-patterns.json").read_bytes()).hexdigest() == PIN_SPEC_SHA256
-    assert "6dc4092c04e2c3c8aec73655b76fed8ec9ea394d" in (VENDOR / "PROVENANCE.md").read_text()
+    assert "75ad3fbf9b3906ec973a0ad6a2ca5e025a13c10e" in (VENDOR / "PROVENANCE.md").read_text()
 
 
 # --- core wrapper -------------------------------------------------------------------------------------

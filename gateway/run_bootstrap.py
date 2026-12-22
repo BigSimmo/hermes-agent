@@ -753,7 +753,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     )
     # Set here (not at import) so incidental gateway.run imports from CLI code don't poison it.
     os.environ["HERMES_EXEC_ASK"] = "1"
-    # Approvals over Telegram/SMS are removed: this only warns about a leftover approvals.remote_ask and clears a stale allowlist.
+    # Tool-hook approvals.remote_ask is retired (verified Telegram owner replies use owner_approval_intake / channel_approval.py): warn if leftover and clear stale allowlist.
     from agent.guard_attestation import attest_gateway_process
     attest_gateway_process()
     from hermes_cli.update_proxy_env import restore_user_proxy_env

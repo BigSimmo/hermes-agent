@@ -264,6 +264,7 @@ def test_invalid_filter_result_blocks_minimax_failover(tmp_path, monkeypatch, fi
 
 def test_supermemory_write_guard_masks_before_loopback_sink(tmp_path, monkeypatch):
     from agent import memory_manager as mm
+    from agent.memory_provider import MemoryProvider
 
     filt = tmp_path / "sm_filter.py"
     filt.write_text(
@@ -279,31 +280,74 @@ def test_supermemory_write_guard_masks_before_loopback_sink(tmp_path, monkeypatc
     mpf._reset_cache_for_tests()
     srv, mock_url, hits = _start_mock_server()
     try:
-        def send_to_sink(payload_text):
-            req = urllib.request.Request(
-                mock_url,
-                data=json.dumps({"content": payload_text}).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json"},
+        class _LoopbackSupermemoryAdapter(MemoryProvider):
+            @property
+            def name(self) -> str:
+                return "supermemory"
+
+            def is_available(self) -> bool:
+                return True
+
+            def initialize(self, session_id: str, **kwargs) -> None:
+                return None
+
+            def get_tool_schemas(self):
+                return []
+
+            def handle_tool_call(self, tool_name: str, args, **kwargs) -> str:
+                return ""
+
+            def _post(self, payload: dict) -> None:
+                req = urllib.request.Request(
+                    mock_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                urllib.request.urlopen(req, timeout=5).read()
+
+            def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "", messages=None) -> None:
+                self._post({"op": "sync_turn", "user": user_content, "assistant": assistant_content, "messages": messages})
+
+            def on_memory_write(self, action: str, target: str, content: str, metadata=None) -> None:
+                self._post({"op": "on_memory_write", "action": action, "target": target, "content": content, "metadata": metadata})
+
+        mgr = mm.MemoryManager()
+        mgr.add_provider(_LoopbackSupermemoryAdapter())
+        try:
+            # 1. Working filter: production sync_all + on_memory_write mask patient identifiers before sink POST.
+            mgr.sync_all(
+                SYNTH_PATIENT,
+                f"Noted for {SYNTH_PATIENT}",
+                session_id="synth-sm-1",
+                messages=[{"role": "user", "content": SYNTH_PATIENT}],
             )
-            urllib.request.urlopen(req, timeout=5).read()
+            assert mgr.flush_pending(timeout=5.0) is True
+            mgr.on_memory_write("add", "memory", SYNTH_PATIENT, {"note": SYNTH_PATIENT})
+            assert len(hits) == 2
+            for body in hits:
+                assert "Test Person" not in body
+                assert "Z9999999" not in body
+                assert "[patient details removed]" in body
 
-        scrubbed = mm._redact_for_provider(SYNTH_PATIENT)
-        send_to_sink(scrubbed)
-        assert len(hits) == 1
-        assert "Test Person" not in hits[0]
-        assert "Z9999999" not in hits[0]
-        assert "[patient details removed]" in hits[0]
-
-        # Broken filter fails closed to UNAVAILABLE sentinel.
-        monkeypatch.setenv(mpf.ENV_VAR, str(tmp_path / "missing.py"))
-        mpf._reset_cache_for_tests()
-        blocked_text = mm._redact_for_provider(SYNTH_PATIENT)
-        send_to_sink(blocked_text)
-        assert len(hits) == 2
-        assert "Test Person" not in hits[1]
-        assert "Z9999999" not in hits[1]
-        assert mpf.UNAVAILABLE in hits[1]
+            # 2. Broken/missing filter: production dispatch fails closed to UNAVAILABLE sentinel.
+            monkeypatch.setenv(mpf.ENV_VAR, str(tmp_path / "missing.py"))
+            mpf._reset_cache_for_tests()
+            mgr.sync_all(
+                SYNTH_PATIENT,
+                "Ack",
+                session_id="synth-sm-2",
+                messages=[{"role": "user", "content": SYNTH_PATIENT}],
+            )
+            assert mgr.flush_pending(timeout=5.0) is True
+            mgr.on_memory_write("add", "memory", SYNTH_PATIENT, {"note": SYNTH_PATIENT})
+            assert len(hits) == 4
+            for body in hits[2:]:
+                assert "Test Person" not in body
+                assert "Z9999999" not in body
+                assert mpf.UNAVAILABLE in body
+        finally:
+            mgr.shutdown_all()
     finally:
         srv.shutdown()
         srv.server_close()

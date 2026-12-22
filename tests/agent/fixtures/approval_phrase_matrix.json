@@ -86,6 +86,8 @@
     {"id": "refuse-hardline-wrong-operation", "text": "yes, restart prod-db", "reply_to": "req1", "target": "prod-db", "step": "delete", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"},
     {"id": "accept-hardline-operation-and-target", "text": "yes, delete prod-db", "reply_to": "req1", "target": "prod-db", "step": "delete", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "accept", "risk": "hard_line"},
     {"id": "refuse-hardline-verb-only-inside-target", "text": "yes, prod-delete-db", "reply_to": "req1", "target": "prod-delete-db", "step": "delete", "question": "Delete prod-delete-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"},
-    {"id": "refuse-hardline-placeholder-step", "text": "yes, exec prod-db", "reply_to": "req1", "target": "prod-db", "step": "exec", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"}
+    {"id": "refuse-hardline-placeholder-step", "text": "yes, exec prod-db", "reply_to": "req1", "target": "prod-db", "step": "exec", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"},
+    {"id": "refuse-hardline-normalized-placeholder-step", "text": "yes, exec approval prod-db", "reply_to": "req1", "target": "prod-db", "step": "exec approval", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"},
+    {"id": "refuse-hardline-placeholder-combo-step", "text": "yes, run action prod-db", "reply_to": "req1", "target": "prod-db", "step": "run-action", "question": "Delete prod-db?", "hard_line": "unrecoverable-delete", "expect": "refuse", "code_group": "hard_line"}
   ]
 }

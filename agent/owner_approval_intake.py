@@ -472,6 +472,7 @@ _GENERIC_NAMES = frozenset({
     "send", "delete", "push", "release", "publish",
 })
 _GENERIC_STEP_NAMES = frozenset({"hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run"})
+_PLACEHOLDER_STEP_TOKENS = frozenset({"hermes", "exec", "approval", "action", "step", "run"})
 
 
 def _names_operation(text: Any, req: PendingOwnerRequest) -> bool:
@@ -480,7 +481,11 @@ def _names_operation(text: Any, req: PendingOwnerRequest) -> bool:
         return False
     step_raw = (getattr(req, "step", "") or "").strip().lower()
     step_tokens = re.findall(r"[a-z0-9]+", step_raw)
-    if not step_tokens or step_raw in _GENERIC_STEP_NAMES:
+    if (
+        not step_tokens
+        or "-".join(step_tokens) in _GENERIC_STEP_NAMES
+        or all(tok in _PLACEHOLDER_STEP_TOKENS for tok in step_tokens)
+    ):
         return False
     # Remove matched PR/URL refs and all occurrences of the contiguous target phrase so a target
     # name like "prod-delete-db" (even repeated) cannot satisfy step="delete" by itself.

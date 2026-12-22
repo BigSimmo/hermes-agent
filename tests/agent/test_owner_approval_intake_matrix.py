@@ -428,6 +428,12 @@ def test_pr_reference_table():
         ("yes, draft wa-health-mail reply to Dr Smith", "wa-health-mail", "send-reply", "wa-health-send", False),
         ("yes, send wa-health-mail reply to Dr Smith", "wa-health-mail", "send-reply", "wa-health-send", True),
         ("yes, prod-db", "prod-db", "exec-approval", "unrecoverable-delete", False),
+        ("yes, exec approval prod-db", "prod-db", "exec approval", "unrecoverable-delete", False),
+        ("yes, exec approval prod-db", "prod-db", "EXEC_APPROVAL", "unrecoverable-delete", False),
+        ("yes, hermes exec prod-db", "prod-db", "hermes exec", "unrecoverable-delete", False),
+        ("yes, run action prod-db", "prod-db", "run-action", "unrecoverable-delete", False),
+        ("yes, approval step prod-db", "prod-db", "approval step", "unrecoverable-delete", False),
+        ("yes, exec run prod-db", "prod-db", "exec-run", "unrecoverable-delete", False),
     ],
 )
 def test_hard_line_requires_matching_operation_and_exact_target_via_handle_chat_update(

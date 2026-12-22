@@ -1086,6 +1086,8 @@ def test_unlinked_affirmative_never_reaches_legacy_approval_while_owner_request_
     ("yes, delete test-service-x", "test-service-x", "restart", "hard-line", False),
     ("yes, delete-guard", "delete-guard", "delete", "hard-line", False),
     ("yes, delete delete-guard", "delete-guard", "delete", "hard-line", True),
+    ("yes, exec approval prod-db", "prod-db", "exec approval", "hard-line", False),
+    ("yes, run action prod-db", "prod-db", "run-action", "hard-line", False),
     ("please merge PR 12", "BigSimmo/x#12", "merge", None, True),
 ])
 def test_only_real_identification_names_a_request(text, target, step, hard, expected):

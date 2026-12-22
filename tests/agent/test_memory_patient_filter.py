@@ -25,13 +25,35 @@ def _fake_filter(tmp_path, body):
 
 FAKE = """
 PATIENT_MASK = '[patient details removed]'
+def _mask_val(value):
+    if isinstance(value, str):
+        if 'UMRN 1234567' in value and 'Jane Citizen' in value:
+            return value.replace('Jane Citizen', PATIENT_MASK).replace('UMRN 1234567', PATIENT_MASK), True, False
+        if 'UNMASKABLE' in value:
+            return value, False, True
+        return value, False, False
+    if isinstance(value, list):
+        out, ch, bl = [], False, False
+        for item in value:
+            nv, nc, nb = _mask_val(item)
+            out.append(nv); ch = ch or nc; bl = bl or nb
+        return out, ch, bl
+    if isinstance(value, tuple):
+        out, ch, bl = _mask_val(list(value))
+        return tuple(out), ch, bl
+    if isinstance(value, dict):
+        out, ch, bl = {}, False, False
+        for k, v in value.items():
+            nv, nc, nb = _mask_val(v)
+            out[k] = nv; ch = ch or nc; bl = bl or nb
+        return out, ch, bl
+    return value, False, False
+
 def redact_object_patient_data(value):
-    if 'UMRN 1234567' in value and 'Jane Citizen' in value:
-        return {'value': value.replace('Jane Citizen', PATIENT_MASK).replace('UMRN 1234567', PATIENT_MASK),
-                'changed': True, 'blocked': False, 'reasons': ['umrn_and_name']}
-    if 'UNMASKABLE' in value:
+    out, changed, blocked = _mask_val(value)
+    if blocked:
         return {'value': value, 'changed': False, 'blocked': True, 'reasons': ['x']}
-    return {'value': value, 'changed': False, 'blocked': False, 'reasons': []}
+    return {'value': out, 'changed': changed, 'blocked': False, 'reasons': ['umrn_and_name'] if changed else []}
 """
 
 

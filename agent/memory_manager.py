@@ -18,7 +18,7 @@ from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.redact import redact_for_egress
-from agent.memory_patient_filter import is_supermemory_provider, mask_patient_details
+from agent.memory_patient_filter import is_supermemory_provider, mask_patient_details, patient_withheld_mask
 
 from agent.memory_caller_scope import bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
 # Moved to agent.memory_context / agent.memory_manager_tools; still importable here because agent.memory_manager is a public
@@ -98,6 +98,20 @@ def _scrub(text: str, *, require_patient_filter: bool = False) -> str:
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
 
 
+_DATA_URI_MASK = "[unscreened data URI removed]"
+
+
+def _withhold(value: Any, mask: str) -> Any:
+    """``value`` with every leaf replaced by ``mask``; only the row's ``role`` / ``type`` survive."""
+    if isinstance(value, dict):
+        return {k: v if k in ("role", "type") else _withhold(v, mask) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_withhold(v, mask) for v in value)
+    if value is None or isinstance(value, bool) or value in ("", _DATA_URI_MASK):
+        return value
+    return mask
+
+
 def _redact_for_provider(*values: Any, require_patient_filter: bool = False) -> Any:
     """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
 
@@ -116,7 +130,7 @@ def _redact_for_provider(*values: Any, require_patient_filter: bool = False) -> 
             if not value:
                 return value
             if require_patient_filter and value.lstrip().lower().startswith("data:"):
-                return "[unscreened data URI removed]"
+                return _DATA_URI_MASK
             return value if value.startswith("data:") else fix(value)
         if isinstance(value, dict):
             out = {k: walk(v, fix) for k, v in value.items()}
@@ -127,6 +141,14 @@ def _redact_for_provider(*values: Any, require_patient_filter: bool = False) -> 
                 return value
             return tuple(items) if isinstance(value, tuple) else items
         return value
+
+    if require_patient_filter and any(isinstance(v, (dict, list, tuple)) or len(values) > 1 for v in values):
+        # Screen the whole dispatch at once: a name and its identifier may sit in sibling fields.
+        dropped = [walk(v, lambda s: s) for v in values]  # only data: URIs change
+        mask = patient_withheld_mask(dropped)
+        if mask is not None:
+            out = [_withhold(v, mask) for v in dropped]
+            return out[0] if len(out) == 1 else tuple(out)
 
     def scrub(text: str) -> str:
         out = _scrub(text, require_patient_filter=require_patient_filter)

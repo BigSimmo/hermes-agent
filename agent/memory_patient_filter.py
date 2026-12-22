@@ -86,6 +86,51 @@ def mask_patient_details(text: str, *, require_filter: bool = False) -> str:
     return value if isinstance(value, str) else UNAVAILABLE
 
 
+def patient_withheld_mask(payload: Any) -> str | None:
+    """Screen a whole structured payload for a strict (Supermemory) dispatch.
+
+    String-by-string masking cannot see a name and a hospital identifier held in sibling fields.
+    Returns None when the payload as a whole is clean, else the text that must replace its values.
+    Fails closed when the filter is unset, unloadable, raises or returns an invalid verdict.
+    """
+    path = os.environ.get(ENV_VAR, "").strip()
+    if not path:
+        return UNAVAILABLE
+    module = _load(path)
+    if isinstance(module, Exception):
+        return UNAVAILABLE
+    try:
+        check = getattr(module, "check_object_patient_data", None)
+        if callable(check):
+            result = check(payload, tier=getattr(module, "PATIENT_WRITE_TIER", "paperclip_write"))
+        else:
+            result = module.redact_object_patient_data(payload)
+        if not isinstance(result, dict) or not isinstance(result.get("blocked"), bool):
+            return UNAVAILABLE
+        clean = not result["blocked"] and (callable(check) or result.get("value", payload) == payload)
+    except Exception:  # noqa: BLE001 - fail closed on filter errors
+        return UNAVAILABLE
+    return None if clean else getattr(module, "PATIENT_MASK", _DEFAULT_MASK)
+
+
+def failover_dispatch_block(agent: Any, messages: Any) -> str | None:
+    """Notice when ``agent`` is about to send patient data over a route it failed over to on MiniMax.
+
+    Screening at activation is not enough: a fallback stays bound through later tool rounds and,
+    during a primary cooldown, later turns. A MiniMax route the user selected is not a failover.
+    """
+    route = (str(getattr(agent, "model", "")), str(getattr(agent, "provider", "")))
+    failover_routes = [getattr(agent, "_init_failover_route", None)]
+    if getattr(agent, "_provider_fallback_active", False) is True:
+        failover_routes.append(getattr(agent, "_provider_fallback_route", None))
+    if route not in failover_routes:
+        return None
+    if not is_minimax_target(route[1], str(getattr(agent, "base_url", "") or ""), route[0]):
+        return None
+    blocked, reason = check_messages_for_patient_data(messages)
+    return minimax_notice_for_reason(reason) if blocked else None
+
+
 def _reset_cache_for_tests() -> None:
     with _lock:
         _cache.clear()

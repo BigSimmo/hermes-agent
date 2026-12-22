@@ -2061,12 +2061,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             minimax_notice_for_reason,
         )
         if is_minimax_target(fb_provider, str(fb.get("base_url") or ""), fb_model):
-            if messages is not None:
-                active_messages = messages
-            else:
-                active_messages = getattr(agent, "_active_api_messages", None)
-                if active_messages is None:
-                    active_messages = getattr(agent, "_session_messages", None)
+            # Only the request being recovered; a stored transcript may be a turn stale.
+            active_messages = messages if messages is not None else getattr(agent, "_active_api_messages", None)
             phi_blocked, phi_reason = check_messages_for_patient_data(active_messages)
             if phi_blocked:
                 logger.warning("Stopped failover to MiniMax (%s): %s", fb_provider, phi_reason)
@@ -2298,6 +2294,10 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
 
     try:
         api_messages = _iteration_summary_api_messages(agent, messages)
+        from agent.memory_patient_filter import failover_dispatch_block
+        blocked_notice = failover_dispatch_block(agent, api_messages)
+        if blocked_notice is not None:
+            return blocked_notice
         build_attempt = _SUMMARY_ATTEMPT_BUILDERS.get(agent.api_mode, _chat_summary_attempt)
         attempt = build_attempt(agent, api_messages, summary_api_request_id)
 

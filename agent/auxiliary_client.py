@@ -3912,6 +3912,18 @@ def _plan_fallback_candidate(
     return destination, _fallback_request_kwargs(destination, **common), _rebuild
 
 
+def _minimax_withheld(provider: Any, base_url: Any, model: Any, messages: Any, task: Optional[str]) -> bool:
+    """True when an auxiliary fallback would send patient data to MiniMax (fail closed)."""
+    from agent.memory_patient_filter import check_messages_for_patient_data, is_minimax_target
+
+    if not is_minimax_target(provider, str(base_url or ""), model):
+        return False
+    blocked, reason = check_messages_for_patient_data(messages)
+    if blocked:
+        logger.warning("Auxiliary %s: stopped failover to MiniMax: %s", task or "call", reason)
+    return blocked
+
+
 def _quarantine_fallback_candidate(
     task: Optional[str], fb_label: str, fb_provider: str, fb_err: Exception, *,
     base_url: str = "", tag: str = "", reason: Optional[str] = None, model: Optional[str] = None,
@@ -4001,6 +4013,8 @@ def _call_fallback_candidate_sync(
         max_tokens=max_tokens, effective_extra_body=effective_extra_body,
         reasoning_config=reasoning_config,
     )
+    if _minimax_withheld(destination.provider, destination.base_url, destination.model, messages, task):
+        return None  # the walk moves on to the next candidate
     provider = _candidate_classification_provider(fb_client, fb_model, fb_label, task)
 
     def _send(client: Any, request_kwargs: dict[str, Any], dest: _FallbackDestination) -> Any:
@@ -4038,6 +4052,8 @@ async def _call_fallback_candidate_async(
         max_tokens=max_tokens, effective_extra_body=effective_extra_body,
         reasoning_config=reasoning_config,
     )
+    if _minimax_withheld(destination.provider, destination.base_url, destination.model, messages, task):
+        return None  # the walk moves on to the next candidate
     provider = classify_as
 
     async def _send(client: Any, request_kwargs: dict[str, Any], dest: _FallbackDestination) -> Any:
@@ -7339,6 +7355,7 @@ def _prepare_aux_request(
         resolved_api_mode = api_mode
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
+    requested_route = resolved_provider
     client, final_model, resolved_provider, effective_provider = _resolve_call_client(
         task, provider=provider, model=model, base_url=base_url, api_key=api_key,
         resolved_provider=resolved_provider, resolved_model=resolved_model,
@@ -7353,6 +7370,11 @@ def _prepare_aux_request(
         if isinstance(client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) else None
     )
     request_provider = effective_provider or resolved_provider
+    # MiniMax reached only because the requested provider was unavailable is a failover.
+    chosen = requested_route if requested_route not in (None, "", "auto") else _read_main_provider()
+    if str(chosen or "auto").lower() != "auto" and not str(chosen).lower().startswith("minimax") and _minimax_withheld(
+            request_provider, getattr(client, "base_url", ""), final_model, messages, task):
+        raise AuxiliaryClientUnavailable("Stopped failover to MiniMax: patient details could not be cleared.")
     if not async_mode:
         compression_config = _get_auxiliary_task_config(task) if task == "compression" else {}  # authoritative: no aux route
         _, effective_extra_body = _compression_fast_lane_controls(

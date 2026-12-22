@@ -4964,6 +4964,8 @@ class TestSynchronousFallbackCachePlans:
         assert "cache_control" not in tools[-1]
 
     def test_third_party_anthropic_fallback_keeps_message_markers_without_tool_marker(self, monkeypatch):
+        # A MiniMax fallback needs a patient filter that clears the (synthetic) request.
+        monkeypatch.setattr("agent.memory_patient_filter.check_messages_for_patient_data", lambda m: (False, "ok"))
         client, resolved_calls, tools = self._run_configured_fallback(monkeypatch, {
             "provider": "custom",
             "model": "claude-sonnet-4-6",

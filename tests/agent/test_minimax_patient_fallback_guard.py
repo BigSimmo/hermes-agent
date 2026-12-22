@@ -405,7 +405,7 @@ def test_all_fallback_call_sites_stash_and_clear_active_api_messages():
     from pathlib import Path
     repo = Path(__file__).resolve().parents[2]
     for rel, expected in [
-        ("agent/turn_api_call.py", 1),
+        ("agent/turn_api_call.py", 2),
         ("agent/turn_api_error.py", 2),
         ("agent/turn_empty_response.py", 1),
         ("agent/turn_recovery.py", 3),
@@ -456,3 +456,108 @@ def test_turn_empty_response_stashes_api_messages_and_clears_after_fallback(tmp_
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _chat_server(status, hits):
+    """Loopback chat-completions endpoint: records bodies, answers ``status``."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", errors="replace")
+            if self.path.endswith("/chat/completions"):
+                hits.append(raw)
+            payload = {"error": {"message": "rate limit exceeded", "type": "rate_limit_error"}}
+            if status == 200:
+                payload = {
+                    "id": "x", "object": "chat.completion", "created": 0, "model": "MiniMax-M3",
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": "fallback reply"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                }
+            body, kind = json.dumps(payload).encode("utf-8"), "application/json"
+            if status == 200 and json.loads(raw or "{}").get("stream"):
+                payload["object"] = "chat.completion.chunk"
+                payload["choices"] = [{"index": 0, "finish_reason": "stop",
+                                       "delta": {"role": "assistant", "content": "fallback reply"}}]
+                body, kind = f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n".encode(), "text/event-stream"
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Retry-After", "600")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+
+def test_real_agent_sticky_minimax_fallback_is_rescreened_each_turn(tmp_path, monkeypatch):
+    """Clean turn fails over; the fallback stays bound in the primary's cooldown, so the next
+    patient-bearing turn must not reach it."""
+    from run_agent import AIAgent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    primary_hits, fallback_hits = [], []
+    primary, primary_url = _chat_server(429, primary_hits)
+    fallback, fallback_url = _chat_server(200, fallback_hits)
+    try:
+        agent = AIAgent(
+            base_url=primary_url, api_key="synthetic-key", provider="custom", model="primary-model",
+            fallback_model={"provider": "custom", "model": "MiniMax-M3", "base_url": fallback_url,
+                            "api_key": "synthetic-key"},
+            quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=[],
+        )
+
+        first = agent.run_conversation(SYNTH_CLEAN)
+        assert first["final_response"] == "fallback reply"
+        assert primary_hits and len(fallback_hits) == 1
+
+        second = agent.run_conversation(SYNTH_PATIENT, conversation_history=first["messages"])
+        assert not any("Z9999999" in body for body in fallback_hits)
+        assert len(fallback_hits) == 1
+        assert mpf.MINIMAX_BLOCK_NOTICE in second["final_response"]
+    finally:
+        for srv in (primary, fallback):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_split_identifiers_across_fields_are_withheld_from_supermemory(tmp_path, monkeypatch):
+    from agent.memory_manager import _redact_for_provider
+
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    messages = [{"role": "user", "content": "Notes for Test Person"}, {"role": "tool", "content": "UMRN Z9999999"}]
+    content, metadata = _redact_for_provider(
+        "Plan unchanged for Test Person", {"record": "UMRN Z9999999", "mrn": 9999999}, require_patient_filter=True)
+    out = _redact_for_provider(messages, require_patient_filter=True)
+    for value in (content, metadata, out):
+        assert "Test Person" not in str(value) and "9999999" not in str(value)
+    assert [m["role"] for m in out] == ["user", "tool"]
+    clean = [{"role": "user", "content": SYNTH_CLEAN}]
+    assert _redact_for_provider(clean, require_patient_filter=True) == clean
+
+
+def test_auxiliary_fallback_to_minimax_is_withheld_for_patient_content(tmp_path, monkeypatch):
+    from agent import auxiliary_client as aux
+
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    url = "https://api.minimax.io/v1"
+    patient = [{"role": "user", "content": SYNTH_PATIENT}]
+    assert aux._minimax_withheld("custom", url, "m", patient, "compression") is True
+    assert aux._minimax_withheld("custom", url, "m", [{"role": "user", "content": SYNTH_CLEAN}], None) is False
+    assert aux._minimax_withheld("openai", "https://api.openai.com/v1", "gpt", patient, None) is False
+    client = types.SimpleNamespace(base_url=url)
+    assert aux._call_fallback_candidate_sync(
+        client, "MiniMax-M3", "fallback_chain[0](custom)", task="title_generation", messages=patient,
+        temperature=None, max_tokens=None, tools=None, effective_timeout=5.0, effective_extra_body={},
+        reasoning_config=None) is None

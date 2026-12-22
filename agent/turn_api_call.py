@@ -243,6 +243,27 @@ def nous_rate_limit_guard(
             compression_attempts=compression_attempts, result=result,
         )
 
+    from agent.memory_patient_filter import failover_dispatch_block
+
+    notice = failover_dispatch_block(agent, api_messages)
+    if notice is not None:
+        agent._buffer_diagnostic_status(notice)
+        try:
+            agent._active_api_messages = api_messages
+            _fb_ok = agent._try_activate_fallback()
+        finally:
+            agent._active_api_messages = None
+        if _fb_ok:
+            active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+            retry_count = compression_attempts = 0
+            return _verdict("break")
+        agent._flush_status_buffer()
+        agent._persist_session(messages, conversation_history)
+        return _verdict("return", stamp_failure({
+            "final_response": notice, "messages": messages, "api_calls": api_call_count,
+            "completed": False, "failed": True, "error": notice,
+        }, FailoverReason.unknown.value, True))
+
     if agent.provider == "nous":
         # A gateway ``x-nous-model-switch`` recorded on the previous response moves this session
         # (and the config default, when it still names the free tier's model) before the next call.

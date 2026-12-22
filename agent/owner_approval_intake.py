@@ -637,6 +637,8 @@ _DELETES_RE = re.compile(r"(?<![\w-])rm\s(?:[^;&|\n]*\s)?-|\b(?:shred|wipefs|mkf
 # Words that add nothing to a yes to a command. Every other word he types must be the command's own.
 _PLAIN_WORDS = (_STRICT_FILLER | {"thanks", "run", "command"}) - {"for", "to", "of", "now"}
 _SAYS_YES_RE = re.compile(r"\W*(?:(?:i\s+)?approved?|yes|yep|yeah|y|ok|okay|sure|go ahead|do it|proceed|confirm(?:ed)?)\b", re.I)
+# Counts as a plain yes to an ordinary command only; a hard line still needs the command's own words.
+_RUN_IT_RE = re.compile(r"\W*(?:please\s+)?run\s+(?:it|this|that)\b", re.I)
 _EDGE = ",.:;!`'\"()"
 _SIMPLE_WORD_RE = re.compile(r"[\w@%+=,./:-]*[\w@%+=/-]")
 _SMART = str.maketrans({"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'", "\u2014": "--", "\u2013": "-"})
@@ -696,7 +698,7 @@ def _command_problem(text: str, req: Any, hard: bool) -> Optional[tuple[str, str
         return "target-mismatch", "he names something this ask doesn't"
     if hard:
         return "hard-line-needs-explicit-words", "a hard line must name the command"
-    if not _SAYS_YES_RE.match(text) or _has_doubt(text, req.target) or not set(said) <= _PLAIN_WORDS | {req.target, req.target.lower()}:
+    if not (_SAYS_YES_RE.match(text) or _RUN_IT_RE.match(text)) or _has_doubt(text, req.target) or not set(said) <= _PLAIN_WORDS | {req.target, req.target.lower()}:
         return "not-affirmative", "only a plain yes, or the command itself, may be said"
     return None
 
@@ -1716,7 +1718,7 @@ def _withdraw(
         or s.record_id and (s.record_id == _record_id(chat_id, reply_to) or s.record_id in replied))), None)
     his_yes = next((s for s in recorded if edited and s.record_id == _record_id(chat_id, ev.message_id)), None)
     if his_yes is not None:
-        if _SAYS_YES_RE.match(text) and "?" not in text and (
+        if (_SAYS_YES_RE.match(text) or _RUN_IT_RE.match(text)) and "?" not in text and (
                 set(_tokens(text)) <= _PLAIN_WORDS | set(_tokens(his_yes.record.get("words", "")))):   # type: ignore[union-attr]
             return None   # still the same yes
         verdict, named, linked = "no", [], his_yes   # he changed his yes into something else

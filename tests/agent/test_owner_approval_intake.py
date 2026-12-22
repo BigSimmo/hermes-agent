@@ -1178,6 +1178,35 @@ def test_hard_line_yes_naming_something_else_is_refused(intake_env, monkeypatch,
 
 
 @requires_ai_rules
+@pytest.mark.parametrize("reply", ["yes", "yes please", "Ok", "go ahead", "Go ahead.", "run it", "Run it please", "yes, run it"])
+def test_plain_direct_yes_is_enough_for_an_ordinary_command_only(intake_env, monkeypatch, reply):
+    _, store = _ask(monkeypatch, intake_env, command="systemctl restart made-up-service", description="service restart")
+    out, _ = _answer(intake_env, store, reply, message_id=90)
+    assert out.status == "accepted" and out.record["words"] == reply
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("reply", ["yes", "yes please", "ok", "go ahead", "run it", "yes, run it"])
+def test_plain_yes_is_never_enough_for_a_hard_line(intake_env, monkeypatch, reply):
+    _, store = _ask(monkeypatch, intake_env, command="made-up-tool delete bucket photos-old", description="permanent removal", risk="hard_line")
+    out, _ = _answer(intake_env, store, reply, message_id=91)
+    assert out.status == "declined" and _read_store(intake_env.store_path) == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("reply", ["yes, restart it", "run it later", "run it?", "don't run it", "run it tomorrow", "run it on other-service"])
+def test_refused_ordinary_reply_shows_words_that_then_work(intake_env, monkeypatch, reply):
+    _, store = _ask(monkeypatch, intake_env, command="systemctl restart made-up-service", description="service restart")
+    out, _ = _answer(intake_env, store, reply, message_id=92)
+    assert out.status == "declined" and _read_store(intake_env.store_path) == []
+    if reply == "yes, restart it":
+        shown = [line for line in out.reply_text.splitlines() if line.lower().startswith("yes")]
+        assert shown, out.reply_text
+        out, _ = _answer(intake_env, store, shown[0], message_id=93)
+        assert out.status == "accepted"
+
+
+@requires_ai_rules
 def test_ordinary_yes_naming_another_thing_is_refused(intake_env, monkeypatch):
     _, store = _ask(monkeypatch, intake_env, command="systemctl restart made-up-service", description="service restart")
     out, _ = _answer(intake_env, store, "yes, restart other-service", message_id=83)

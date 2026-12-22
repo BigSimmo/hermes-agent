@@ -1,0 +1,163 @@
+"""Loopback mock proof for MiniMax patient-data failover guard (Item 24).
+
+Uses synthetic data only ('Test Person', 'UMRN Z9999999') and a 127.0.0.1 loopback
+mock HTTP server — never contacts real MiniMax or real Supermemory.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import threading
+import types
+import urllib.request
+
+import pytest
+
+from agent import chat_completion_helpers as cch
+from agent import memory_patient_filter as mpf
+
+
+SYNTH_PATIENT = "Synthetic review for Test Person, UMRN Z9999999. Plan unchanged."
+SYNTH_CLEAN = "Routine status check: tests are green."
+
+
+@pytest.fixture(autouse=True)
+def _fresh_filter(monkeypatch):
+    mpf._reset_cache_for_tests()
+    monkeypatch.delenv(mpf.ENV_VAR, raising=False)
+    yield
+    mpf._reset_cache_for_tests()
+
+
+def _fake_filter(tmp_path):
+    path = tmp_path / "patient_filter.py"
+    path.write_text(
+        "PATIENT_WRITE_TIER = 'paperclip_write'\n"
+        "def check_object_patient_data(value, tier='paperclip_write'):\n"
+        "    text = str(value)\n"
+        "    if 'Z9999999' in text and 'Test Person' in text:\n"
+        "        return {'blocked': True, 'reasons': ['paperclip_umrn_and_name']}\n"
+        "    return {'blocked': False, 'reasons': []}\n"
+        "def redact_object_patient_data(value):\n"
+        "    return {'value': value, 'changed': False, 'blocked': False, 'reasons': []}\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def _start_mock_server():
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            hits.append(self.rfile.read(ln).decode("utf-8", errors="replace"))
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/anthropic/v1/messages", hits
+
+
+def _make_agent(fb_entry):
+    notices = []
+    agent = types.SimpleNamespace(
+        provider="openai-codex",
+        model="gpt-primary",
+        base_url="https://example.invalid",
+        _fallback_chain=[fb_entry],
+        _fallback_index=0,
+        _fallback_activated=False,
+        _unavailable_fallback_keys=set(),
+        _rate_limited_until=0.0,
+        _stale_call_streak=0,
+        _provider_fallback_active=False,
+        _provider_fallback_route=None,
+        _notices=notices,
+        _buffer_fallback_notice=lambda msg: notices.append(msg),
+        _buffer_diagnostic_status=lambda msg: notices.append(msg),
+        _flush_status_buffer=lambda: None,
+        _emit_diagnostic_status=lambda msg: notices.append(msg),
+        log_prefix="",
+        api_mode="chat_completions",
+        runtime_capabilities=None,
+    )
+    return agent
+
+
+def test_minimax_target_detection():
+    assert mpf.is_minimax_target("minimax") is True
+    assert mpf.is_minimax_target("minimax-oauth") is True
+    assert mpf.is_minimax_target("minimax-cn") is True
+    assert mpf.is_minimax_target("custom", base_url="https://api.minimax.io/anthropic") is True
+    assert mpf.is_minimax_target("custom", model="MiniMax-M3") is True
+    assert mpf.is_minimax_target("openai-codex", base_url="https://api.openai.com/v1", model="gpt-6") is False
+
+
+def test_patient_chat_stops_minimax_failover_with_zero_mock_hits(tmp_path, monkeypatch):
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    srv, mock_url, hits = _start_mock_server()
+    try:
+        fb = {"provider": "minimax-oauth", "model": "MiniMax-M3", "base_url": mock_url}
+        agent = _make_agent(fb)
+        agent._active_api_messages = [{"role": "user", "content": SYNTH_PATIENT}]
+
+        def fake_bind(ag, entry, provider, model):
+            req = urllib.request.Request(
+                entry["base_url"],
+                data=json.dumps({"messages": ag._active_api_messages}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=5).read()
+            return (ag.model, ag.provider)
+
+        monkeypatch.setattr("agent.route_binding.bind_route_entry", fake_bind)
+        monkeypatch.setattr(cch, "rewrite_prompt_model_identity", lambda *a, **kw: None)
+        monkeypatch.setattr(cch, "_log_fallback_activated", lambda *a, **kw: None)
+        monkeypatch.setattr(cch, "_reset_stale_streak", lambda *a, **kw: None)
+        monkeypatch.setattr(cch, "_fallback_chain_exhausted", lambda *a, **kw: False)
+
+        activated = cch.try_activate_fallback(agent)
+        assert activated is False
+        assert hits == []
+        assert any(mpf.MINIMAX_BLOCK_NOTICE in n for n in agent._notices)
+
+        # Clean non-patient chat still fails over to MiniMax unchanged.
+        clean_agent = _make_agent(fb)
+        clean_agent._active_api_messages = [{"role": "user", "content": SYNTH_CLEAN}]
+        monkeypatch.setattr("hermes_cli.observability.shared_metrics_events.record_fallback", lambda **kw: None)
+        monkeypatch.setattr("agent.native_compaction.resolve_native_compaction_capabilities", lambda **kw: None)
+        activated_clean = cch.try_activate_fallback(clean_agent)
+        assert activated_clean is True
+        assert len(hits) == 1
+        assert SYNTH_CLEAN in hits[0]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_broken_configured_filter_fails_closed_on_minimax_failover(tmp_path, monkeypatch):
+    monkeypatch.setenv(mpf.ENV_VAR, str(tmp_path / "missing_patient_filter.py"))
+    srv, mock_url, hits = _start_mock_server()
+    try:
+        fb = {"provider": "minimax-oauth", "model": "MiniMax-M3", "base_url": mock_url}
+        agent = _make_agent(fb)
+        agent._active_api_messages = [{"role": "user", "content": SYNTH_CLEAN}]
+        monkeypatch.setattr("agent.route_binding.bind_route_entry", lambda *a, **kw: pytest.fail("must not bind"))
+        monkeypatch.setattr(cch, "_fallback_chain_exhausted", lambda *a, **kw: False)
+        assert cch.try_activate_fallback(agent) is False
+        assert hits == []
+    finally:
+        srv.shutdown()
+        srv.server_close()

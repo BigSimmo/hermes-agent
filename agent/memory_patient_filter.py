@@ -310,19 +310,34 @@ def screen_structured_patient_data(
     return _restore_tuples(value, out)
 
 
+def _on_minimax(agent: Any) -> bool:
+    return is_minimax_target(
+        str(getattr(agent, "provider", "")), str(getattr(agent, "base_url", "") or ""), str(getattr(agent, "model", "")))
+
+
+def _on_minimax_failover(agent: Any) -> bool:
+    """True when ``agent`` is currently on a MiniMax route it reached by failing over."""
+    route = (str(getattr(agent, "model", "")), str(getattr(agent, "provider", "")))
+    failover_routes = [getattr(agent, "_init_failover_route", None)]
+    if getattr(agent, "_provider_fallback_active", False) is True:
+        failover_routes.append(getattr(agent, "_provider_fallback_route", None))
+    return route in failover_routes and _on_minimax(agent)
+
+
+def inherit_failover_route(parent: Any, child: Any) -> None:
+    """A subagent or fork built on its parent's failed-over MiniMax route is on a failover too."""
+    if (_on_minimax_failover(parent) and _on_minimax(child)
+            and str(getattr(child, "provider", "")) == str(getattr(parent, "provider", ""))):
+        child._init_failover_route = (str(getattr(child, "model", "")), str(getattr(child, "provider", "")))
+
+
 def failover_dispatch_block(agent: Any, messages: Any) -> str | None:
     """Notice when ``agent`` is about to send patient data over a route it failed over to on MiniMax.
 
     Screening at activation is not enough: a fallback stays bound through later tool rounds and,
     during a primary cooldown, later turns. A MiniMax route the user selected is not a failover.
     """
-    route = (str(getattr(agent, "model", "")), str(getattr(agent, "provider", "")))
-    failover_routes = [getattr(agent, "_init_failover_route", None)]
-    if getattr(agent, "_provider_fallback_active", False) is True:
-        failover_routes.append(getattr(agent, "_provider_fallback_route", None))
-    if route not in failover_routes:
-        return None
-    if not is_minimax_target(route[1], str(getattr(agent, "base_url", "") or ""), route[0]):
+    if not _on_minimax_failover(agent):
         return None
     blocked, reason = check_messages_for_patient_data(messages)
     return minimax_notice_for_reason(reason) if blocked else None

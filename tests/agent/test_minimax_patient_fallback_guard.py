@@ -789,3 +789,51 @@ def test_auxiliary_fallback_to_minimax_is_withheld_for_patient_content(tmp_path,
         client, "MiniMax-M3", "fallback_chain[0](custom)", task="title_generation", messages=patient,
         temperature=None, max_tokens=None, tools=None, effective_timeout=5.0, effective_extra_body={},
         reasoning_config=None) is None
+
+
+def test_subagent_inherits_parent_minimax_failover_screen(tmp_path, monkeypatch):
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    route = {"model": "MiniMax-M3", "provider": "minimax", "base_url": "https://api.minimax.io/v1"}
+    patient = [{"role": "user", "content": SYNTH_PATIENT}]
+    parent = types.SimpleNamespace(
+        **route, _provider_fallback_active=True, _provider_fallback_route=("MiniMax-M3", "minimax"))
+    child, grandchild = types.SimpleNamespace(**route), types.SimpleNamespace(**route)
+    mpf.inherit_failover_route(parent, child)
+    mpf.inherit_failover_route(child, grandchild)
+    assert mpf.failover_dispatch_block(grandchild, patient) == mpf.MINIMAX_BLOCK_NOTICE
+    chosen = types.SimpleNamespace(**route)
+    mpf.inherit_failover_route(types.SimpleNamespace(**route), chosen)
+    assert mpf.failover_dispatch_block(chosen, patient) is None
+
+
+@pytest.mark.parametrize("config_provider", ["auto", "openai-codex"])
+def test_auxiliary_origin_of_auto_route_counts_runtime_and_config(config_provider, monkeypatch):
+    from agent import auxiliary_client as aux
+
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"model": {"provider": config_provider}})
+    monkeypatch.setattr(aux, "_read_main_provider", lambda: "minimax")
+    runtime = {"provider": "openrouter" if config_provider == "auto" else "minimax"}
+    assert aux._aux_failover_origin("auto", runtime) == (
+        "openrouter" if config_provider == "auto" else "openai-codex")
+    assert aux._aux_failover_origin("minimax", runtime) is None
+
+
+@pytest.mark.parametrize("later", [True, False])
+def test_auxiliary_unavailable_route_walks_past_withheld_minimax(later, tmp_path, monkeypatch):
+    from agent import auxiliary_client as aux
+
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    chain = [(types.SimpleNamespace(base_url="https://api.minimax.io/v1"), "MiniMax-M3", "fallback_chain[0](minimax)")]
+    if later:
+        chain.append((types.SimpleNamespace(base_url="https://api.openai.com/v1"), "gpt", "fallback_chain[1](openai)"))
+
+    def walk(task, failed, reason="", skip_lanes=()):
+        return next((c for c in chain if aux._fallback_lane(*c) not in skip_lanes), (None, None, ""))
+
+    monkeypatch.setattr(aux, "_try_configured_fallback_chain", walk)
+    patient = [{"role": "user", "content": SYNTH_PATIENT}]
+    if later:
+        assert aux._allowed_unavailable_fallback("compression", "openai-codex", False, patient) == chain[1]
+    else:
+        with pytest.raises(aux.AuxiliaryClientUnavailable):
+            aux._allowed_unavailable_fallback("compression", "openai-codex", False, patient)

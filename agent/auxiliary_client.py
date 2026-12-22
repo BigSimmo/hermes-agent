@@ -7338,6 +7338,46 @@ class _PreparedAuxRequest(NamedTuple):
     base_info: str
 
 
+def _aux_failover_origin(requested: Optional[str], main_runtime: Optional[dict[str, Any]]) -> Optional[str]:
+    """The non-MiniMax provider a MiniMax resolution would be failing over from, else None.
+
+    An auto route has two records of the main choice: the persisted config and the live runtime
+    (which a main-loop failover may have moved to MiniMax). Either one naming another provider counts.
+    """
+    if requested not in (None, "", "auto"):
+        candidates = [requested]
+    else:
+        persisted = ""
+        with contextlib.suppress(Exception):
+            from hermes_cli.config import load_config_readonly
+            model_cfg = load_config_readonly().get("model", {})
+            persisted = model_cfg.get("provider", "") if isinstance(model_cfg, dict) else ""
+        candidates = [_normalize_main_runtime(main_runtime).get("provider"), persisted, _read_main_provider()]
+    for name in candidates:
+        lowered = str(name or "").strip().lower()
+        if lowered and lowered != "auto" and not lowered.startswith("minimax"):
+            return lowered
+    return None
+
+
+def _allowed_unavailable_fallback(
+    task: Optional[str], failed_provider: str, is_auto: bool, messages: list,
+) -> tuple[Any, Optional[str], str]:
+    """Walk on past a withheld MiniMax entry to the next configured fallback that may take the request."""
+    walks = [_try_configured_fallback_chain] + ([_try_main_fallback_chain] if is_auto else [])
+    tried: set = set()
+    for walk in walks:
+        while True:
+            client, model, label = walk(task, failed_provider, reason="MiniMax withheld", skip_lanes=tried)
+            if client is None or _fallback_lane(client, model, label) in tried:
+                break
+            tried.add(_fallback_lane(client, model, label))
+            provider = _fallback_provider_from_label(label)
+            if not _minimax_withheld(provider, getattr(client, "base_url", ""), model, messages, task):
+                return client, model, label
+    raise AuxiliaryClientUnavailable("Stopped failover to MiniMax: patient details could not be cleared.")
+
+
 def _prepare_aux_request(
     task: Optional[str], *, provider: Optional[str], model: Optional[str], base_url: Optional[str],
     api_key: Optional[str], main_runtime: dict[str, Any], messages: list,
@@ -7371,10 +7411,14 @@ def _prepare_aux_request(
     )
     request_provider = effective_provider or resolved_provider
     # MiniMax reached only because the requested provider was unavailable is a failover.
-    chosen = requested_route if requested_route not in (None, "", "auto") else _read_main_provider()
-    if str(chosen or "auto").lower() != "auto" and not str(chosen).lower().startswith("minimax") and _minimax_withheld(
+    failed = _aux_failover_origin(requested_route, main_runtime)
+    if failed and _minimax_withheld(
             request_provider, getattr(client, "base_url", ""), final_model, messages, task):
-        raise AuxiliaryClientUnavailable("Stopped failover to MiniMax: patient details could not be cleared.")
+        client, final_model, request_provider = _allowed_unavailable_fallback(
+            task, failed, requested_route in (None, "", "auto"), messages)
+        if async_mode:
+            client, final_model = _to_async_client(client, final_model or "", is_vision=(task == "vision"))
+        resolved_provider = effective_provider = request_provider
     if not async_mode:
         compression_config = _get_auxiliary_task_config(task) if task == "compression" else {}  # authoritative: no aux route
         _, effective_extra_body = _compression_fast_lane_controls(

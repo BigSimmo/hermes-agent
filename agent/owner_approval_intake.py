@@ -144,13 +144,23 @@ class PendingRequestStore:
         self._requests: dict[str, PendingOwnerRequest] = {}
         self._registered: dict[str, dt.datetime] = {}
         self._ttls: dict[str, dt.timedelta] = {}
+        self._live: dict[str, Callable[[], Optional[Mapping[str, Any]]]] = {}
         self._clock = clock or _utcnow
         self._ttl = ttl
 
-    def register(self, request: PendingOwnerRequest, *, ttl: Optional[dt.timedelta] = None) -> None:
+    def register(
+        self,
+        request: PendingOwnerRequest,
+        *,
+        ttl: Optional[dt.timedelta] = None,
+        live_action: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
+    ) -> None:
         """Register a request. ``ttl`` shortens its expiry; it never extends past the store's cap."""
         with self._lock:
             self._requests[request.request_id] = request
+            self._live.pop(request.request_id, None)
+            if live_action is not None:
+                self._live[request.request_id] = live_action
             self._registered[request.request_id] = self._clock()
             self._ttls[request.request_id] = min(ttl, self._ttl) if ttl is not None else self._ttl
 
@@ -158,7 +168,14 @@ class PendingRequestStore:
         with self._lock:
             self._registered.pop(request_id, None)
             self._ttls.pop(request_id, None)
+            self._live.pop(request_id, None)
             return self._requests.pop(request_id, None)
+
+    def current_action(self, request_id: str) -> Optional[Mapping[str, Any]]:
+        """The action really waiting now, read from its own source; ``None`` when unknown or gone."""
+        with self._lock:
+            provider = self._live.get(request_id)
+        return provider() if provider is not None else None
 
     def set_ask_message_id(self, request_id: str, ask_message_id: str) -> bool:
         with self._lock:
@@ -173,6 +190,7 @@ class PendingRequestStore:
         for rid in [r for r, t in self._registered.items() if t + self._ttls.get(r, self._ttl) <= now]:
             self._registered.pop(rid, None)
             self._ttls.pop(rid, None)
+            self._live.pop(rid, None)
             self._requests.pop(rid, None)
 
     def select_for_chat(
@@ -284,6 +302,7 @@ def register_from_approval_prompt(
     command: str = "",
     store: Optional[PendingRequestStore] = None,
     now: Optional[dt.datetime] = None,
+    live_action: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
 ) -> Optional[str]:
     """Register a pending owner request when Hermes asks for approval in a Telegram private chat.
 
@@ -328,7 +347,7 @@ def register_from_approval_prompt(
             expected_digest="",
         )
         ttl = dt.timedelta(seconds=ttl_s) if ttl_s is not None and ttl_s > 0 else None
-        (store or _DEFAULT_PENDING_STORE).register(request, ttl=ttl)
+        (store or _DEFAULT_PENDING_STORE).register(request, ttl=ttl, live_action=live_action)
         return request.request_id
     except Exception as exc:
         logger.warning("Owner approval pending registration failed (err=%s)", type(exc).__name__)
@@ -1132,6 +1151,12 @@ def handle_telegram_update(raw_update: Any, pending: PendingOwnerRequest, **kwar
         return IntakeOutcome(status="unavailable", code="unexpected-error")
 
 
+def _with_live_action(store: PendingRequestStore, request_id: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    if kwargs.get("current_action") is not None or kwargs.get("expected_digest"):
+        return kwargs
+    return {**kwargs, "current_action": store.current_action(request_id)}
+
+
 def handle_chat_update(
     raw_update: Any,
     store: PendingRequestStore,
@@ -1176,7 +1201,10 @@ def handle_chat_update(
             ]
             if len(candidates) == 1:
                 chosen = candidates[0]
-                outcome = handle_telegram_update(raw_update, chosen, config=config, pending_count=1, **kwargs)
+                outcome = handle_telegram_update(
+                    raw_update, chosen, config=config, pending_count=1,
+                    **_with_live_action(store, chosen.request_id, kwargs),
+                )
                 if outcome.status == "accepted":
                     store.clear(chosen.request_id)
                 return outcome
@@ -1200,7 +1228,8 @@ def handle_chat_update(
                 ),
             )
         outcome = handle_telegram_update(
-            raw_update, sel.pending, config=config, pending_count=max(sel.pending_count, 1), **kwargs
+            raw_update, sel.pending, config=config, pending_count=max(sel.pending_count, 1),
+            **_with_live_action(store, sel.pending.request_id, kwargs),
         )
         if outcome.status == "accepted":
             store.clear(sel.pending.request_id)

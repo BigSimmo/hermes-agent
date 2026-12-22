@@ -990,3 +990,31 @@ def test_ambiguous_long_message_passes_through_to_agent():
     assert oai.handle_chat_update(_tg_update(text=long_), store, config=cfg) is None
     out = oai.handle_chat_update(_tg_update(text="yes"), store, config=cfg)
     assert out.status == "declined" and out.code == "ambiguous-pending"
+
+
+@pytest.mark.parametrize("change", [None, {"command": "rm -rf /tmp/x"}, "gone"], ids=["same", "changed", "gone"])
+def test_hook_registered_request_checks_the_live_gateway_approval(monkeypatch, change):
+    import tools.approval as ta
+    store = oai.PendingRequestStore()
+    r, _ = _runner(_ButtonAdapter(_SendResult(True, "555")), monkeypatch, store)
+    live = [dict(_DATA)]
+    monkeypatch.setattr(ta, "list_gateway_approvals", lambda sk: [dict(d) for d in live] if sk == "sk" else [])
+    r._render_approval_sync(dict(_DATA))
+    (req,) = store.list_pending()
+    if change == "gone":
+        live.clear()
+    elif change:
+        live[0].update(change)
+    seen = []
+
+    def fake_update(raw, pending, **kw):
+        action = kw["current_action"]
+        digest = action and oai.compute_action_digest(channel="telegram", chat_id=pending.chat_id, **action)
+        seen.append(digest == pending.action_digest)
+        return oai.IntakeOutcome(status="declined")
+
+    monkeypatch.setattr(oai, "handle_telegram_update", fake_update)
+    msg = {"message": {"message_id": 1, "chat": {"id": OWNER_ID}, "text": "yes",
+                       "reply_to_message": {"message_id": "555"}}}
+    assert oai.handle_chat_update(msg, store, config=oai.OwnerIntakeConfig(enabled=True)) is not None
+    assert seen == [change is None]

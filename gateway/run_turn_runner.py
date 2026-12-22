@@ -727,6 +727,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         """
         try:
             from agent import owner_approval_intake as oai
+            from gateway.run import _redact_approval_command
             source = getattr(self._ctx, "source", None)
             if getattr(source, "platform", None) != Platform.TELEGRAM:
                 return None
@@ -737,6 +738,25 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if timeout_s is None:
                 from gateway.platforms.base_exec_approval import approval_timeout_seconds
                 timeout_s = approval_timeout_seconds()
+            session_key, gateway_request_id = self._ctx.session_key or "", approval_data.get("request_id")
+
+            def _live_action():
+                """Rebuild the action from the approval still queued in tools.approval, never from the
+                owner request; ``None`` (refused at intake) once it has settled or cannot be found."""
+                from tools.approval import list_gateway_approvals
+                if not (session_key and gateway_request_id):
+                    return None
+                for live in list_gateway_approvals(session_key):
+                    if live.get("request_id") == gateway_request_id:
+                        desc = _redact_approval_command(live.get("description")) or ea_default_reason_text()
+                        return {
+                            "question": f"{desc}: {_redact_approval_command(live.get('command', ''))}",
+                            "target": str(live.get("target") or "hermes-exec"),
+                            "step": str(live.get("step") or "exec-approval"),
+                            "hard_line": "hard-line" if str(live.get("risk")) == "hard_line" else None,
+                        }
+                return None
+
             request_id = oai.register_from_approval_prompt(
                 config=oai.load_intake_config(),
                 platform="telegram",
@@ -748,6 +768,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 risk=str(approval_data.get("risk") or "low"),
                 issue_id=issue_id,
                 ask_message_id=str(message_id or ""),
+                live_action=_live_action,
                 ttl_s=min(float(timeout_s), 24 * 3600) if timeout_s and float(timeout_s) > 0 else None,
             )
             if request_id:

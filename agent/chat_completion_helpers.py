@@ -2056,20 +2056,21 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             continue
 
         from agent.memory_patient_filter import (
-            MINIMAX_BLOCK_NOTICE,
             check_messages_for_patient_data,
             is_minimax_target,
+            minimax_notice_for_reason,
         )
         if is_minimax_target(fb_provider, str(fb.get("base_url") or ""), fb_model):
-            active_messages = (
-                messages
-                if messages is not None
-                else (getattr(agent, "_active_api_messages", None) or getattr(agent, "_session_messages", None) or [])
-            )
+            if messages is not None:
+                active_messages = messages
+            else:
+                active_messages = getattr(agent, "_active_api_messages", None)
+                if active_messages is None:
+                    active_messages = getattr(agent, "_session_messages", None)
             phi_blocked, phi_reason = check_messages_for_patient_data(active_messages)
             if phi_blocked:
                 logger.warning("Stopped failover to MiniMax (%s): %s", fb_provider, phi_reason)
-                _buffer_fallback_notice(agent, MINIMAX_BLOCK_NOTICE)
+                _buffer_fallback_notice(agent, minimax_notice_for_reason(phi_reason))
                 unavailable.add(fb_key)
                 continue
 

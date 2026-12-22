@@ -23,6 +23,14 @@ MINIMAX_BLOCK_NOTICE = (
     "Stopped failover to MiniMax: this conversation appears to contain patient details, "
     "which are not permitted on MiniMax. Retry when the primary model recovers or mask patient details first."
 )
+MINIMAX_CONVERSATION_UNAVAILABLE_NOTICE = (
+    "Stopped failover to MiniMax: conversation history is unavailable or empty, so patient details "
+    "could not be screened before switching to MiniMax. Retry when the primary model recovers."
+)
+MINIMAX_FILTER_UNAVAILABLE_NOTICE = (
+    "Stopped failover to MiniMax: the patient filter is unavailable or returned an invalid verdict, "
+    "so this conversation cannot be screened before switching to MiniMax. Retry when the primary model recovers."
+)
 _MINIMAX_PROVIDERS = frozenset({"minimax", "minimax-oauth", "minimax-cn"})
 _MINIMAX_HOST_TOKENS = ("minimax.io", "minimaxi.com", "minimax.chat", "api.minimax.")
 
@@ -97,13 +105,23 @@ def _default_filter_path() -> str:
     return ""
 
 
+def minimax_notice_for_reason(reason: str) -> str:
+    if reason == "conversation_unavailable":
+        return MINIMAX_CONVERSATION_UNAVAILABLE_NOTICE
+    if reason in ("patient_filter_unavailable", "patient_filter_error", "invalid_filter_result"):
+        return MINIMAX_FILTER_UNAVAILABLE_NOTICE
+    return MINIMAX_BLOCK_NOTICE
+
+
 def check_messages_for_patient_data(messages: Any) -> tuple[bool, str]:
     """Return ``(blocked, reason)`` for a conversation message list before MiniMax failover.
 
-    Fails closed for MiniMax targets whenever no patient filter is available/loadable or errors,
-    so a host without ``HERMES_PATIENT_FILTER`` or local ``ai-rules/patient_filter.py`` can never
-    fail over a potentially patient-bearing conversation to MiniMax. Never logs message text.
+    Fails closed for MiniMax targets whenever the conversation is unavailable/empty, no patient
+    filter is available/loadable, the filter raises, or it returns an invalid/incomplete verdict.
+    Never logs message text.
     """
+    if not isinstance(messages, (list, tuple)) or len(messages) == 0:
+        return True, "conversation_unavailable"
     path = _default_filter_path()
     if not path:
         return True, "patient_filter_unavailable"
@@ -115,12 +133,20 @@ def check_messages_for_patient_data(messages: Any) -> tuple[bool, str]:
         check_obj = getattr(module, "check_object_patient_data", None)
         if callable(check_obj):
             res = check_obj(messages, tier=tier)
-            if isinstance(res, dict) and res.get("blocked"):
+            if not isinstance(res, dict) or not isinstance(res.get("blocked"), bool):
+                return True, "invalid_filter_result"
+            if res["blocked"]:
                 reasons = [str(r) for r in (res.get("reasons") or []) if r]
                 return True, ",".join(reasons) or "patient_data_detected"
             return False, "ok"
         res = module.redact_object_patient_data(str(messages))
-        if isinstance(res, dict) and (res.get("blocked") or res.get("changed")):
+        if (
+            not isinstance(res, dict)
+            or not isinstance(res.get("blocked"), bool)
+            or not isinstance(res.get("changed"), bool)
+        ):
+            return True, "invalid_filter_result"
+        if res["blocked"] or res["changed"]:
             return True, "patient_data_detected"
         return False, "ok"
     except Exception:  # noqa: BLE001 - fail closed on filter errors

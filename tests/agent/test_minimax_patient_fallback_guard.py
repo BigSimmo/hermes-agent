@@ -175,7 +175,135 @@ def test_missing_filter_without_env_fails_closed_on_minimax_failover(monkeypatch
         monkeypatch.setattr(cch, "_fallback_chain_exhausted", lambda *a, **kw: False)
         assert cch.try_activate_fallback(agent) is False
         assert hits == []
-        assert any(mpf.MINIMAX_BLOCK_NOTICE in n for n in agent._notices)
+        assert any(mpf.MINIMAX_FILTER_UNAVAILABLE_NOTICE in n for n in agent._notices)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_missing_or_empty_conversation_blocks_minimax_failover(tmp_path, monkeypatch):
+    from agent import turn_recovery as tr
+    monkeypatch.setenv(mpf.ENV_VAR, _fake_filter(tmp_path))
+    srv, mock_url, hits = _start_mock_server()
+    try:
+        fb = {"provider": "minimax-oauth", "model": "MiniMax-M3", "base_url": mock_url}
+        monkeypatch.setattr("agent.route_binding.bind_route_entry", lambda *a, **kw: pytest.fail("must not bind"))
+        monkeypatch.setattr(cch, "_fallback_chain_exhausted", lambda *a, **kw: False)
+
+        # Missing (_active_api_messages is None, no _session_messages)
+        a_none = _make_agent(fb)
+        a_none._active_api_messages = None
+        assert cch.try_activate_fallback(a_none) is False
+        assert any(mpf.MINIMAX_CONVERSATION_UNAVAILABLE_NOTICE in n for n in a_none._notices)
+
+        # Empty list
+        a_empty = _make_agent(fb)
+        a_empty._active_api_messages = []
+        assert cch.try_activate_fallback(a_empty) is False
+        assert any(mpf.MINIMAX_CONVERSATION_UNAVAILABLE_NOTICE in n for n in a_empty._notices)
+
+        # Codex app-server recovery path with neither result["messages"] nor _session_messages
+        a_codex = _make_agent(fb)
+        a_codex._primary_runtime = None
+        a_codex._has_pending_fallback = lambda: True
+        a_codex._try_activate_fallback = lambda **kw: cch.try_activate_fallback(a_codex, **kw)
+        assert tr.activate_codex_app_server_fallback(
+            a_codex,
+            {"error": "rate limit exceeded", "api_error": RuntimeError("429")},
+        ) is False
+        assert a_codex._active_api_messages is None
+        assert any(mpf.MINIMAX_CONVERSATION_UNAVAILABLE_NOTICE in n for n in a_codex._notices)
+        assert hits == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize(
+    "filter_body",
+    [
+        "PATIENT_WRITE_TIER = 'paperclip_write'\n"
+        "def check_object_patient_data(value, tier='paperclip_write'):\n"
+        "    return None\n"
+        "def redact_object_patient_data(value):\n"
+        "    return {'value': value, 'changed': False, 'blocked': False, 'reasons': []}\n",
+        "PATIENT_WRITE_TIER = 'paperclip_write'\n"
+        "def check_object_patient_data(value, tier='paperclip_write'):\n"
+        "    return {}\n"
+        "def redact_object_patient_data(value):\n"
+        "    return {'value': value, 'changed': False, 'blocked': False, 'reasons': []}\n",
+        "PATIENT_WRITE_TIER = 'paperclip_write'\n"
+        "def check_object_patient_data(value, tier='paperclip_write'):\n"
+        "    return {'blocked': 'no', 'reasons': []}\n"
+        "def redact_object_patient_data(value):\n"
+        "    return {'value': value, 'changed': False, 'blocked': False, 'reasons': []}\n",
+        "PATIENT_WRITE_TIER = 'paperclip_write'\n"
+        "def redact_object_patient_data(value):\n"
+        "    return {'value': value, 'blocked': False}\n",
+    ],
+)
+def test_invalid_filter_result_blocks_minimax_failover(tmp_path, monkeypatch, filter_body):
+    bad = tmp_path / "bad_filter.py"
+    bad.write_text(filter_body, encoding="utf-8")
+    monkeypatch.setenv(mpf.ENV_VAR, str(bad))
+    mpf._reset_cache_for_tests()
+    srv, mock_url, hits = _start_mock_server()
+    try:
+        fb = {"provider": "minimax-oauth", "model": "MiniMax-M3", "base_url": mock_url}
+        agent = _make_agent(fb)
+        agent._active_api_messages = [{"role": "user", "content": SYNTH_CLEAN}]
+        monkeypatch.setattr("agent.route_binding.bind_route_entry", lambda *a, **kw: pytest.fail("must not bind"))
+        monkeypatch.setattr(cch, "_fallback_chain_exhausted", lambda *a, **kw: False)
+        assert cch.try_activate_fallback(agent) is False
+        assert hits == []
+        assert any(mpf.MINIMAX_FILTER_UNAVAILABLE_NOTICE in n for n in agent._notices)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_supermemory_write_guard_masks_before_loopback_sink(tmp_path, monkeypatch):
+    from agent import memory_manager as mm
+
+    filt = tmp_path / "sm_filter.py"
+    filt.write_text(
+        "PATIENT_MASK = '[patient details removed]'\n"
+        "def redact_object_patient_data(value):\n"
+        "    text = str(value)\n"
+        "    if 'Test Person' in text and 'Z9999999' in text:\n"
+        "        return {'value': text.replace('Test Person, UMRN Z9999999', PATIENT_MASK), 'changed': True, 'blocked': False, 'reasons': ['umrn_and_name']}\n"
+        "    return {'value': value, 'changed': False, 'blocked': False, 'reasons': []}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(mpf.ENV_VAR, str(filt))
+    mpf._reset_cache_for_tests()
+    srv, mock_url, hits = _start_mock_server()
+    try:
+        def send_to_sink(payload_text):
+            req = urllib.request.Request(
+                mock_url,
+                data=json.dumps({"content": payload_text}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=5).read()
+
+        scrubbed = mm._redact_for_provider(SYNTH_PATIENT)
+        send_to_sink(scrubbed)
+        assert len(hits) == 1
+        assert "Test Person" not in hits[0]
+        assert "Z9999999" not in hits[0]
+        assert "[patient details removed]" in hits[0]
+
+        # Broken filter fails closed to UNAVAILABLE sentinel.
+        monkeypatch.setenv(mpf.ENV_VAR, str(tmp_path / "missing.py"))
+        mpf._reset_cache_for_tests()
+        blocked_text = mm._redact_for_provider(SYNTH_PATIENT)
+        send_to_sink(blocked_text)
+        assert len(hits) == 2
+        assert "Test Person" not in hits[1]
+        assert "Z9999999" not in hits[1]
+        assert mpf.UNAVAILABLE in hits[1]
     finally:
         srv.shutdown()
         srv.server_close()

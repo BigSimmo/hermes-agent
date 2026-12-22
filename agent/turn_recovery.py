@@ -1747,7 +1747,10 @@ def activate_codex_app_server_fallback(agent: Any, result: dict[str, Any]) -> bo
     agent._buffer_diagnostic_status(
         _eager_fallback_status(classified, classified.reason == FailoverReason.upstream_rate_limit, False))
     try:
-        agent._active_api_messages = result.get("messages") or getattr(agent, "_session_messages", None) or []
+        _msgs = result.get("messages")
+        if _msgs is None:
+            _msgs = getattr(agent, "_session_messages", None)
+        agent._active_api_messages = _msgs
         return bool(agent._try_activate_fallback(reason=classified.reason))
     finally:
         agent._active_api_messages = None

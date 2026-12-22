@@ -36,6 +36,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Optional
 
+from agent.estop import is_engaged
+
 logger = logging.getLogger(__name__)
 
 OWNER_APPROVAL_V2_MARKER = "[OWNER-APPROVAL v2]"
@@ -152,6 +154,7 @@ class PendingRequestStore:
         self._answered: set[str] = set()   # approved requests whose waiting command was since answered in Hermes
         self._said_no: dict[str, int] = {}   # chat or request id -> id of the owner's latest "no" about it
         self._offered: dict[tuple[str, str], None] = {}
+        self.fault_told = False   # he has heard that the records can't be read, and they still can't
         self._clock = clock or _utcnow
         self._ttl = ttl
 
@@ -1239,6 +1242,8 @@ def _words_that_work(ca: Any, pending: PendingOwnerRequest, ca_pending: Any, acc
 def _ask_again_text(pending: PendingOwnerRequest, code: str, words: str) -> str:
     if code == "estop-josh-only":
         return "Emergency stop and agent resume controls cannot be approved by relay."
+    if code == "paused":
+        return "Not approved: Hermes is paused, so nothing was signed or sent. Resume Hermes first, then reply to the request again."
     label = f" for {pending.target}" if _is_command(pending) else f" ({pending.question})"
     if code == "said-no":
         return f"Not approved{label}. Nothing is recorded."
@@ -1420,7 +1425,7 @@ def _handle_telegram_update_inner(
         if not direct_reply and not named:
             raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
         if _is_command(pending):
-            return _refuse_withdrawn(ca, config.record_store_path, ev, pending)   # check_event has judged every word
+            return _refuse_withdrawn(ca, config.record_store_path, ev, pending, sinks, eff_now)   # check_event has judged every word
         # Both modes: finally, the reply itself must be free of doubt; and be plain.
         step_words = set(re.findall(r"[a-z]+", (pending.step or "").lower()))
         if _has_doubt(ev.text, pending.target or ""):
@@ -1429,7 +1434,7 @@ def _handle_telegram_update_inner(
         if not _is_plain_approval(ev.text, pending, require_target=destructive):
             code = "hard-line-needs-explicit-words" if destructive else "not-affirmative"
             raise ca.Declined(code, "only the affirmation, operation and exact target may be said")
-        _refuse_withdrawn(ca, config.record_store_path, ev, pending)
+        _refuse_withdrawn(ca, config.record_store_path, ev, pending, sinks, eff_now)
 
     def accepts(words: str) -> bool:
         """Would these words, typed as a direct reply now, be taken?"""
@@ -1445,6 +1450,11 @@ def _handle_telegram_update_inner(
         check(ev)
         if said_no:
             raise ca.Declined("withdrawn", "he said no after this yes")
+        if is_engaged():
+            raise ca.Declined("paused", "nothing is signed or sent while Hermes is paused")
+        first = _undelivered(ca, config.record_store_path, pending, sinks, eff_now)
+        if first is not None:   # known by the message that was signed, so only the places that missed it get it
+            ev = dataclasses.replace(ev, message_id=first["msg_ref"].rpartition(":")[2])
         record = ca.take_approval(ev, ca_pending, **take_kwargs)
     except ca.Declined as exc:
         # Log ONLY the refusal code — never the owner's words.
@@ -1467,7 +1477,7 @@ def _handle_telegram_update_inner(
             failed_sinks=dict(exc.failed),
             reply_text=(
                 f"Approval signed ({exc.record.get('id', '')}), but delivery failed for: "
-                f"{', '.join(sorted(exc.failed))}."
+                f"{', '.join(sorted(exc.failed))}. It isn't sent again by itself: to retry, reply yes to the request the same way."
             ),
         )
 
@@ -1520,6 +1530,15 @@ _DONT_STOP_RE = re.compile(rf"\b(?:don['\u2019]?t|do not|never|not|no need to)\s
 _NO_START_RE = re.compile(r"\s*(?:no|nope|nah|n|deny|denied|reject|cancel|stop|don['\u2019]?t|do not)\b", re.I)
 
 
+def is_refusal(raw_update: Any, *, even_after_yes: bool = False) -> bool:
+    """He says no, stop or wait. While Hermes works, such a message must always reach the job as well. "Ok, stop" counts
+    only with ``even_after_yes``, for a reply that turned out not to approve anything."""
+    text = _get_field(_unwrap_raw_telegram_message(raw_update)[0], "text")
+    if not isinstance(text, str) or not _STOPPISH_RE.search(_FRIENDLY_NO_RE.sub(" ", text)):
+        return False
+    return not _SAYS_YES_RE.match(text) or even_after_yes and set(_tokens(text)) <= _STOP_FILLER
+
+
 class _NotCancelled(Exception):
     """He did take an approval back, but the record could not be changed."""
 
@@ -1540,7 +1559,18 @@ def _read_records(path: str) -> list[dict[str, Any]]:
     return records
 
 
-def _refuse_withdrawn(ca: Any, path: str, ev: Any, pending: PendingOwnerRequest) -> None:
+def _undelivered(ca: Any, path: str, pending: PendingOwnerRequest, sinks: Any, now: dt.datetime) -> Optional[dict[str, Any]]:
+    """The live signed yes to this request that some place never confirmed: another good yes sends that same record again."""
+    for rec in _read_records(path):
+        if (rec.get("request_id") == pending.request_id and rec.get("sig") and not rec.get("withdrawn_at")
+                and rec.get("scope") == {"targets": [pending.target], "steps": [pending.step]}
+                and dt.datetime.fromisoformat(rec["expires_at"]) > now
+                and set(sinks) - ca.RecordStore(path).delivered(rec["id"])):
+            return rec
+    return None
+
+
+def _refuse_withdrawn(ca: Any, path: str, ev: Any, pending: PendingOwnerRequest, sinks: Any, now: dt.datetime) -> None:
     try:
         records = _read_records(path)
     except (OSError, ValueError) as exc:
@@ -1548,7 +1578,9 @@ def _refuse_withdrawn(ca: Any, path: str, ev: Any, pending: PendingOwnerRequest)
     this = _record_id(ev.chat_id, ev.message_id)
     if any(rec.get("withdrawn_at") and (rec["id"] == this or rec.get("request_id") == pending.request_id) for rec in records):
         raise ca.Declined("withdrawn")
-    if any((rec["id"] == this) != (rec.get("request_id") == pending.request_id) for rec in records):
+    retry = _undelivered(ca, path, pending, sinks, now)
+    if any((rec["id"] == this) != (rec.get("request_id") == pending.request_id) for rec in records
+           if retry is None or rec["id"] != retry["id"]):
         raise ca.Declined("request-already-used", "one yes per request, one request per yes")
 
 
@@ -1671,18 +1703,32 @@ def handle_withdrawal(
         return None   # ordinary chat never waits for the records
     try:
         with _RECORDS_LOCK:
-            return _withdraw(raw_update, msg, text, store, config=config, inbound=inbound, edited=edited,
-                             post=http_post or _default_http_post, now=now or _utcnow())
+            outcome = _withdraw(raw_update, msg, text, store, config=config, inbound=inbound, edited=edited,
+                                post=http_post or _default_http_post, now=now or _utcnow())
+        store.fault_told = False
+        return outcome
     except Exception as exc:
         logger.warning("Owner approval withdrawal failed (code=withdrawal-failed, err=%s)", type(exc).__name__)
         asked = _asked(store.known_requests(extract_chat_id(raw_update)).values())
         if not isinstance(exc, _NotCancelled) and (
                 not _read_no(text, asked, None)[0] or _chat_type_str(_get_field(_get_field(msg, "chat"), "type")) != "private"):
             return None
+        chat_id, message_id = extract_chat_id(raw_update), _id_str(_get_field(msg, "message_id"))
+        offered = not isinstance(exc, _NotCancelled) and not store.first_offer(chat_id, message_id)
+        # Once is enough for ordinary chat. With a yes known to be out there, he hears it every time.
+        if offered or store.fault_told and not isinstance(exc, _NotCancelled) and not store.recently_decided(chat_id):
+            return None
+        store.fault_told = True
         return IntakeOutcome(
             status="delivery_failed", code="withdrawal-failed",
             reply_text="Nothing was cancelled: I could not read or change the approval records. "
                        "If you meant to take an approval back, treat it as still live.")
+
+
+def _is_topic_root(msg: Any) -> bool:
+    """In a topic, Telegram marks every plain message as a reply to the message that opened the topic."""
+    root = _id_str(_get_field(_get_field(msg, "reply_to_message"), "message_id"))
+    return bool(root and _get_field(msg, "is_topic_message") and root == _id_str(_get_field(msg, "message_thread_id")))
 
 
 def _withdraw(
@@ -1712,10 +1758,13 @@ def _withdraw(
     waiting = _asked(r for r in store.list_pending() if r.request_id in known and r.request_id not in taken)
 
     # What he replied to: the request, his own yes, or the message that said it was recorded.
+    if _is_topic_root(msg):
+        reply_to = ""
     replied = str(_get_field(_get_field(msg, "reply_to_message"), "text") or "") if reply_to else ""
+    quoted = [s for s in recorded if s.record_id in replied]   # a list of several says nothing about which one he means
     linked = next((s for s in recorded + waiting if reply_to and (
         reply_to == getattr(known.get(s.request_id), "ask_message_id", "")
-        or s.record_id and (s.record_id == _record_id(chat_id, reply_to) or s.record_id in replied))), None)
+        or s.record_id and (s.record_id == _record_id(chat_id, reply_to) or [s] == quoted))), None)
     his_yes = next((s for s in recorded if edited and s.record_id == _record_id(chat_id, ev.message_id)), None)
     if his_yes is not None:
         if (_SAYS_YES_RE.match(text) or _RUN_IT_RE.match(text)) and "?" not in text and (
@@ -1724,6 +1773,8 @@ def _withdraw(
         verdict, named, linked = "no", [], his_yes   # he changed his yes into something else
     else:
         verdict, named = _read_no(text, live + waiting, linked)
+        if reply_to and linked is None and not quoted and not named and not re.search(r"\bapprov", text, re.I):
+            return None   # his answer to some other message
     if not verdict or (not edited and not store.first_offer(chat_id, ev.message_id)):
         return None
     if verdict == "no":
@@ -1778,7 +1829,10 @@ def _cancel(
     said = []
     for s in chosen:
         store.clear(s.request_id)
-        copies = sorted(ca.RecordStore(config.record_store_path).delivered(s.record_id))
+        try:
+            copies = sorted(ca.RecordStore(config.record_store_path).delivered(s.record_id))
+        except (OSError, ValueError):   # it is cancelled all the same; only where copies went is unknown
+            copies = ["other places I can't list"]
         until = dt.datetime.fromisoformat(s.record["expires_at"]).astimezone(dt.timezone(dt.timedelta(hours=8)))   # type: ignore[index]
         line = f"Hermes's own copy of the approval for {s.target} ({s.record_id}) is cancelled and can't be used again."
         if copies:
@@ -1855,9 +1909,10 @@ def handle_chat_update(
         if not replies_to_pending and not sel.ambiguous and _is_bare_affirmative(text):
             # Bare ok/yes/sure without a direct reply link is normal chat (neither yes nor no).
             return None
-        if not replies_to_pending and isinstance(text, str) and _NO_START_RE.match(text) and not _read_no(
-                text, _asked(store.known_requests(chat_id).values()), None)[0]:
-            return None   # "don't forget the milk" answers no request
+        if not replies_to_pending and isinstance(text, str) and _NO_START_RE.match(text):
+            verdict, named = _read_no(text, _asked(store.known_requests(chat_id).values()), None)
+            if not verdict or reply_to and not named and not _is_topic_root(msg):
+                return None   # "don't forget the milk", or his answer to some other message
         if sel.ambiguous:
             unlinked_cond_or_q = isinstance(text, str) and (
                 "?" in text

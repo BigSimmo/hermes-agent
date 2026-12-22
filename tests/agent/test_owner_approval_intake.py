@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agent import owner_approval_intake as oai
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_busy import GatewayBusySessionMixin
 from gateway.run_inbound import GatewayInboundMixin
 from gateway.session import SessionSource
 from hermes_cli.config_defaults import DEFAULT_CONFIG
@@ -505,6 +506,14 @@ def test_non_inbound_text_is_always_refused(intake_env):
 # ---------------------------------------------------------------------------
 
 
+def _bind_owner_checks(runner):
+    """Give a stand-in runner the gateway's own approval checks."""
+    from gateway.run_busy import GatewayBusySessionMixin as Busy
+    runner._OWNER_CHECK_WAIT_S = Busy._OWNER_CHECK_WAIT_S
+    for name in ("_offer_owner_message", "_withdraw_owner_approval", "_tell_owner"):
+        setattr(runner, name, getattr(Busy, name).__get__(runner))
+
+
 class _FakeGateway(GatewayInboundMixin):
     def __init__(self, *, intake_config: oai.OwnerIntakeConfig, pending_store: oai.PendingRequestStore):
         self._owner_approval_config = intake_config
@@ -512,6 +521,14 @@ class _FakeGateway(GatewayInboundMixin):
 
     def _peek_session_state(self, _key: str):
         return None
+
+    def _is_session_running(self, _key: str) -> bool:
+        return False
+
+    _offer_owner_message = GatewayBusySessionMixin._offer_owner_message
+    _withdraw_owner_approval = GatewayBusySessionMixin._withdraw_owner_approval
+    _tell_owner = GatewayBusySessionMixin._tell_owner
+    _OWNER_CHECK_WAIT_S = GatewayBusySessionMixin._OWNER_CHECK_WAIT_S
 
 
 def _make_gateway_event(raw_message: Any, *, text: str = "yes, restart it", internal: bool = False) -> tuple[MessageEvent, SessionSource]:
@@ -1065,7 +1082,7 @@ def test_unlinked_affirmative_never_reaches_legacy_approval_while_owner_request_
         _handle_deny_command=approve, _hm_owner_approval_reply=no_intake, _delivery_adapter_for=lambda s: None,
     )
     runner._owner_intake_pending = lambda source: Busy._owner_intake_pending(runner, source)
-    runner._withdraw_owner_approval = lambda event: Busy._withdraw_owner_approval(runner, event)
+    _bind_owner_checks(runner)
     monkeypatch.setattr(ta, "has_blocking_approval", lambda key: True)
     event = SimpleNamespace(allow_gateway_control=True, text=text,
                             source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id=OWNER_ID))
@@ -1652,7 +1669,7 @@ def test_busy_chat_cancels_once_and_the_message_still_reaches_the_agent(intake_e
     runner = SimpleNamespace(_owner_approval_config=intake_env.make_config(), _owner_approval_pending_store=store,
                              _owner_approval_now=lambda: NOW, _owner_approval_http_post=intake_env.http_post,
                              _delivery_adapter_for=lambda s: object(), _send_busy_reply=reply)
-    runner._withdraw_owner_approval = lambda event: Busy._withdraw_owner_approval(runner, event)
+    _bind_owner_checks(runner)
     monkeypatch.setattr(ta, "has_blocking_approval", lambda key: False)
     event = SimpleNamespace(allow_gateway_control=True, text="stop", raw_message=_tg_update(text="stop", message_id=60),
                             source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id=OWNER_ID))
@@ -1672,3 +1689,137 @@ async def test_gateway_tells_the_owner_what_was_cancelled(intake_env):
     assert "is cancelled" in await gw._hm_pending_reply_intercepts(event, source, "k")
     event, source = _make_gateway_event(_tg_update(text="thanks", message_id=61))
     assert await gw._hm_pending_reply_intercepts(event, source, "k") is None
+
+
+# ---------------------------------------------------------------------------
+# 10. A "stop" always gets through, a pause blocks no withdrawal and signs nothing, and a failed delivery can be retried
+# ---------------------------------------------------------------------------
+
+
+@requires_ai_rules
+def test_a_fault_is_told_once_in_ordinary_chat_and_each_time_while_a_yes_may_be_live(intake_env):
+    say, store = _approved(intake_env)
+    good = intake_env.store_path.read_bytes()
+    intake_env.store_path.write_bytes(good + b"{oops\n")
+    assert [say("no", n).code for n in (60, 61)] == ["withdrawal-failed"] * 2
+    assert say("no", 61) is None   # the same message, offered again
+    later = oai.PendingRequestStore(clock=lambda: NOW)   # restarted: nothing known to be live
+
+    def chat(text, message_id):
+        return oai.handle_chat_update(_tg_update(text=text, message_id=message_id), later, config=intake_env.make_config(), now=NOW)
+
+    assert chat("no", 62).code == "withdrawal-failed"
+    assert chat("no", 63) is None and chat("cancel", 64) is None
+    intake_env.store_path.write_bytes(good)
+    assert chat("cancel that", 65).status == "withdrawn"
+
+
+@requires_ai_rules
+def test_unreadable_receipts_do_not_hide_that_it_was_cancelled(intake_env):
+    say, _ = _approved(intake_env)
+    receipts = Path(str(intake_env.store_path) + ".delivered")
+    receipts.unlink()
+    receipts.mkdir()
+    out = say("cancel that", 60)
+    assert out.status == "withdrawn" and "can't list" in out.reply_text and _live(intake_env) == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("text", ["no", "stop", "cancel that", "no thanks"])
+def test_an_answer_to_another_message_cancels_nothing(intake_env, text):
+    say, store = _approved(intake_env)
+    assert say(text, 60, "Shall I also tidy the notes?") is None
+    assert _live(intake_env) == ["test-service-x"]
+    assert say("cancel test-service-x", 61, "Shall I also tidy the notes?").status == "withdrawn"
+    store.register(_pending(request_id="req-w", target="svc-w", question="Restart svc-w?", ask_message_id="45"))
+    assert say(text, 62, "Shall I also tidy the notes?") is None
+    assert say("yes", 63, 45).status == "accepted"
+
+
+@requires_ai_rules
+def test_every_message_in_a_topic_is_not_a_reply(intake_env):
+    _, store = _approved(intake_env)
+    raw = _tg_update(text="cancel that", message_id=60, reply_to_message={"message_id": 7})
+    raw["message"].update(is_topic_message=True, message_thread_id=7)
+    assert oai.handle_chat_update(raw, store, config=intake_env.make_config(), http_post=intake_env.http_post, now=NOW).status == "withdrawn"
+
+
+@requires_ai_rules
+def test_answering_the_list_of_live_approvals_cancels_the_one_he_names(intake_env):
+    say, _ = _approved(intake_env, "svc-a", "svc-b")
+    asked = say("cancel that", 60)
+    assert asked.code == "which-approval"
+    second = _read_store(intake_env.store_path)[1]["id"]
+    assert say(f"cancel approval {second}", 61, asked.reply_text).status == "withdrawn"
+    assert _live(intake_env) == ["svc-a"]
+
+
+def _failing(env, *down):
+    def post(url, headers, body, timeout):
+        if any(url.startswith(d) for d in down):
+            raise OSError("made-up outage")
+        return env.http_post(url, headers, body, timeout)
+    return post
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("down", [(PAPERCLIP_URL, HUB_URL), (HUB_URL,), (PAPERCLIP_URL,)], ids=["both", "hub", "paperclip"])
+def test_a_second_yes_sends_the_same_record_to_the_places_that_missed_it(intake_env, down):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(_pending())
+
+    def say(text, message_id, post):
+        return oai.handle_chat_update(_tg_update(text=text, message_id=message_id, reply_to_message={"message_id": 40}), store,
+                                      config=intake_env.make_config(), http_post=post, now=NOW)
+
+    first = say("yes", 50, _failing(intake_env, *down))
+    assert first.status == "delivery_failed" and "to retry, reply yes" in first.reply_text
+    intake_env.posts.clear()
+    assert say("yes?", 51, intake_env.http_post).status == "declined" and intake_env.posts == []
+    second = say("yes", 52, intake_env.http_post)
+    assert second.status == "accepted" and second.record == first.record
+    assert sorted(p["url"].split("/")[2] for p in intake_env.posts) == sorted(d.split("/")[2] for d in down)
+    assert len(_read_store(intake_env.store_path)) == 1
+    assert say("yes", 53, intake_env.http_post) is None   # settled: nothing waits any more
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("how", ["taken back", "run out", "arrived"])
+def test_no_retry_of_a_yes_that_was_taken_back_ran_out_or_arrived(intake_env, how):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(_pending())
+    reply = {"message_id": 40}
+
+    def say(text, message_id, post, now=NOW):
+        return oai.handle_chat_update(_tg_update(text=text, message_id=message_id, reply_to_message=reply, date=int(now.timestamp()) - 5), store,
+                                      config=intake_env.make_config(), http_post=post, now=now)
+
+    say("yes", 50, intake_env.http_post if how == "arrived" else _failing(intake_env, PAPERCLIP_URL, HUB_URL))
+    if how == "taken back":
+        assert say("no", 51, intake_env.http_post).status == "withdrawn"
+    store.register(_pending())
+    intake_env.posts.clear()
+    out = say("yes", 52, intake_env.http_post, NOW + dt.timedelta(hours=3) if how == "run out" else NOW)
+    assert out.status == "declined" and intake_env.posts == []
+
+
+@requires_ai_rules
+def test_a_yes_while_paused_is_neither_signed_nor_sent(intake_env, monkeypatch, tmp_path):
+    from agent import estop
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(_pending())
+
+    def yes(message_id, post=intake_env.http_post):
+        return oai.handle_chat_update(_tg_update(text="yes", message_id=message_id, reply_to_message={"message_id": 40}), store,
+                                      config=intake_env.make_config(), http_post=post, now=NOW)
+
+    estop.engage("test")
+    out = yes(50)
+    assert (out.status, out.code) == ("declined", "paused") and "Hermes is paused" in out.reply_text
+    assert _read_store(intake_env.store_path) == [] and intake_env.posts == []
+    assert estop.disengage() and yes(51, _failing(intake_env, PAPERCLIP_URL, HUB_URL)).status == "delivery_failed"
+    estop.engage("test")
+    assert yes(52).code == "paused" and intake_env.posts == []   # no retry either
+    assert estop.disengage() and yes(53).status == "accepted"

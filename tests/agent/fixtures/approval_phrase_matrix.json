@@ -70,6 +70,8 @@
     {"id": "refuse-direct-reply-repo-qualified-on-unqualified-req", "text": "yes, merge BigSimmo/other-repo#12", "reply_to": "req1", "expect": "refuse", "code_group": "target_mismatch"},
     {"id": "accept-direct-reply-matching-pr-url", "text": "yes, merge https://github.com/BigSimmo/ai-rules/pull/12", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "accept", "risk": "low"},
     {"id": "refuse-direct-reply-wrong-pr-url-repo", "text": "yes, merge https://github.com/BigSimmo/edge-platform/pull/12", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"},
-    {"id": "refuse-direct-reply-wrong-pr-url-number", "text": "yes, merge https://github.com/BigSimmo/ai-rules/pull/99/files", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"}
+    {"id": "refuse-direct-reply-wrong-pr-url-number", "text": "yes, merge https://github.com/BigSimmo/ai-rules/pull/99/files", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"},
+    {"id": "refuse-direct-reply-autolink-wrong-pr", "text": "ok <https://github.com/BigSimmo/ai-rules/pull/99>", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "refuse", "code_group": "target_mismatch"},
+    {"id": "accept-direct-reply-autolink-matching-pr", "text": "yes, merge <https://github.com/BigSimmo/ai-rules/pull/12>", "reply_to": "req1", "target": "BigSimmo/ai-rules#12", "question": "Merge BigSimmo/ai-rules#12?", "expect": "accept", "risk": "low"}
   ]
 }

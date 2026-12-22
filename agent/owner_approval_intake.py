@@ -343,7 +343,8 @@ _YES_NO_RE = re.compile(
 _BARE_AFFIRMATIVE_RE = re.compile(r"^\s*(?:yes|yep|yeah|y|ok|okay|sure)[.!]?\s*$", re.IGNORECASE)
 _PR_NUM_RE = re.compile(r"\bpr[\s#-]*(\d+)\b", re.IGNORECASE)
 _REPO_PR_RE = re.compile(r"(?<![A-Za-z0-9._/-])(?:([A-Za-z0-9._-]+)/)?([A-Za-z0-9._-]+)#(\d+)\b", re.IGNORECASE)
-_PR_URL_RE = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/(\d+)(?=[/?#.,;)\s]|$)", re.IGNORECASE)
+# Keep identical to PR_URL_RE in ai-rules channel_approval.py (autolink/trailing delimiters included).
+_PR_URL_RE = re.compile(r"""https?://(?:www\.)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/(\d+)(?=[/?#.,;)>\]\}!:"'`\s]|$)""", re.IGNORECASE)
 _NAME_FILLER = frozenset(
     "please confirm confirmed this that these those want wants should would could with from your have "
     "will okay sure approve approved approval about into them then than there here what which when ahead proceed "

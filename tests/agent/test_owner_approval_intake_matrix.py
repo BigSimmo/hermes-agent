@@ -340,3 +340,47 @@ def test_register_from_approval_prompt_populates_and_verifies_action_digest(env)
         upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW, current_action=matching_action
     )
     assert ok is not None and ok.status == "accepted"
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("force_compat", [False, True], ids=["installed", "compat"])
+@pytest.mark.parametrize(
+    "wrapped",
+    ["<{}>", "({})", "[{}]", "{{{}}}", "{}!", "{}:", '"{}" ok', "'{}' ok", "`{}`", "{}>"],
+)
+def test_delimited_pr_url_target_binding_in_both_dependency_modes(env, monkeypatch, force_compat, wrapped):
+    if force_compat:
+        # Present the pre-#780 signature so only the local compatibility parser can see the conflict.
+        ca = oai.load_channel_approval(AI_RULES_DIR)
+        real_take = ca.take_approval
+
+        def legacy_take(ev, pending, *, taken_by, allowlist, signer, store, sinks, key_id, bot_ids, now):
+            return real_take(ev, pending, taken_by=taken_by, allowlist=allowlist, signer=signer,
+                             store=store, sinks=sinks, key_id=key_id, bot_ids=bot_ids, now=now)
+
+        monkeypatch.setattr(ca, "take_approval", legacy_take)
+        monkeypatch.setattr(ca, "check_event", lambda *a, **k: "low", raising=False)
+        monkeypatch.setattr(oai, "load_channel_approval", lambda _p: ca)
+    url = "https://github.com/BigSimmo/ai-rules/pull/{}"
+    conflict = wrapped.format(url.format(99))
+    assert oai._explicit_target_conflict(
+        conflict, SimpleNamespace(target="BigSimmo/ai-rules#12")
+    )
+    assert not oai._explicit_target_conflict(
+        wrapped.format(url.format(12)), SimpleNamespace(target="BigSimmo/ai-rules#12")
+    )
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="req-url", channel="telegram", chat_id=env.owner,
+        asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(), target="BigSimmo/ai-rules#12",
+        step="merge", question="Merge BigSimmo/ai-rules#12?", asked_by="hermes-local",
+        issue_id="JOSA-9999", ask_message_id="77",
+    ))
+    msg = _tg_msg(f"yes, merge {conflict}", owner=env.owner, msg_id=88,
+                  date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()), reply_to_msg_id="77")
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is not None and out.status == "declined"
+    # Quoted words are refused as quotes before the target check by newer ai-rules; either way nothing is signed.
+    if force_compat or wrapped[0] not in "\"'":
+        assert out.code == "target-mismatch"
+    assert env.sent == []

@@ -368,6 +368,32 @@ def test_supermemory_write_guard_masks_before_loopback_sink(tmp_path, monkeypatc
                     assert "Test Person" not in body
                     assert "Z9999999" not in body
                     assert mpf.UNAVAILABLE in body
+
+            # 4. Under strict Supermemory mode, data: URIs (text or inline media, even uppercase/spaced)
+            # are withheld instead of skipped, both with a working filter and with the filter unset.
+            data_text = f"data:text/plain,{SYNTH_PATIENT}"
+            data_img = "DATA:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+            for env_path in (str(filt), None):
+                if env_path is None:
+                    monkeypatch.delenv(mpf.ENV_VAR, raising=False)
+                else:
+                    monkeypatch.setenv(mpf.ENV_VAR, env_path)
+                mpf._reset_cache_for_tests()
+                before = len(hits)
+                mgr.sync_all(
+                    data_text,
+                    data_img,
+                    session_id=f"synth-sm-data-{before}",
+                    messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_img}}, {"type": "text", "text": f" {data_text}"}]}],
+                )
+                assert mgr.flush_pending(timeout=5.0) is True
+                mgr.on_memory_write("add", "memory", data_text, {"media": data_img})
+                assert len(hits) == before + 2
+                for body in hits[before:]:
+                    assert "Test Person" not in body
+                    assert "Z9999999" not in body
+                    assert "iVBORw0KGgo" not in body
+                    assert "[unscreened data URI removed]" in body
         finally:
             mgr.shutdown_all()
     finally:

@@ -113,7 +113,11 @@ def _redact_for_provider(*values: Any, require_patient_filter: bool = False) -> 
 
     def walk(value: Any, fix) -> Any:
         if isinstance(value, str):
-            return value if not value or value.startswith("data:") else fix(value)
+            if not value:
+                return value
+            if require_patient_filter and value.lstrip().lower().startswith("data:"):
+                return "[unscreened data URI removed]"
+            return value if value.startswith("data:") else fix(value)
         if isinstance(value, dict):
             out = {k: walk(v, fix) for k, v in value.items()}
             return value if all(out[k] is value[k] for k in value) else out

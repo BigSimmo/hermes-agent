@@ -1212,7 +1212,7 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
             http_post=http_post,
             now=now_val,
         )
-        if outcome is not None and outcome.status in ("accepted", "declined", "delivery_failed"):
+        if outcome is not None and outcome.status in ("accepted", "declined", "withdrawn", "delivery_failed"):
             return outcome.reply_text
         return None
 

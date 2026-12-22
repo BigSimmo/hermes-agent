@@ -716,23 +716,55 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,
                                         timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
 
-    def _register_owner_approval_request(self, approval_data: dict, command: str, description: str, message_id=None):
+    def _owner_approval_ref(self, approval_data: dict) -> Optional[tuple[str, str]]:
+        """(target, step) of an ask whose typed yes is signed for another agent to check, or None when it isn't one.
+
+        By default the target is the task and the step is this exact command: the pair the reader checks. The old
+        fixed ``hermes-exec`` / ``exec-approval`` named no action, so every reader refused the signed yes.
+        """
+        from agent import owner_approval_intake as oai
+        issue_id = str(approval_data.get("issue_id") or "").strip()
+        source = getattr(self._ctx, "source", None)
+        if not issue_id or getattr(source, "platform", None) != Platform.TELEGRAM:
+            return None
+        if str(getattr(source, "chat_type", "") or "").lower() not in ("dm", "private"):
+            return None
+        if not oai.load_intake_config().enabled:
+            return None
+        command = str(approval_data.get("command") or "")
+        step = str(approval_data.get("step") or "").strip() or (oai.command_step(command) if command.strip() else "")
+        return (str(approval_data.get("target") or "").strip() or issue_id, step) if step else None
+
+    def _owner_action(self, approval_data: dict) -> Optional[dict]:
+        """What a typed yes to this ask would be signed for, in the words the owner saw."""
+        from gateway.run import _redact_approval_command
+        ref = self._owner_approval_ref(approval_data)
+        if ref is None:
+            return None
+        desc = _redact_approval_command(approval_data.get("description")) or ea_default_reason_text()
+        command = _redact_approval_command(approval_data.get("command", ""))
+        hard_line = str(approval_data.get("hard_line") or "")
+        return {
+            "question": f"{desc.replace(': ', ', ')}: {command}",  # the first ": " is where the command starts
+            "target": ref[0],
+            "step": ref[1],
+            "hard_line": hard_line or ("hard-line" if str(approval_data.get("risk")) == "hard_line" else None),
+        }
+
+    def _register_owner_approval_request(self, approval_data: dict, message_id=None):
         """Register this exec-approval prompt as a pending owner request (Telegram private chat only).
 
         Call only after the prompt send is confirmed. Inert unless ``approvals.owner_intake.enabled``
-        is True; never raises. Needs an ``issue_id`` in the approval data (no issue, no registration);
-        the target is ``approval_data["target"]`` or a fixed ``hermes-exec``, never the session key.
+        is True; never raises. Needs an ``issue_id`` in the approval data (no issue, no registration).
+        Target and step name this exact ask (``_owner_approval_ref``), never the session key.
         Expiry is the prompt timeout, at most 24 h. The pending request is cleared when the approval
         settles by any path. The reply path is ``gateway/run_inbound.py::_hm_owner_approval_reply``.
         """
         try:
             from agent import owner_approval_intake as oai
-            from gateway.run import _redact_approval_command
             source = getattr(self._ctx, "source", None)
-            if getattr(source, "platform", None) != Platform.TELEGRAM:
-                return None
-            issue_id = str(approval_data.get("issue_id") or "").strip()
-            if not issue_id:
+            action = self._owner_action(approval_data)
+            if action is None:
                 return None
             timeout_s = approval_data.get("timeout_s")
             if timeout_s is None:
@@ -748,13 +780,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     return None
                 for live in list_gateway_approvals(session_key):
                     if live.get("request_id") == gateway_request_id:
-                        desc = _redact_approval_command(live.get("description")) or ea_default_reason_text()
-                        return {
-                            "question": f"{desc}: {_redact_approval_command(live.get('command', ''))}",
-                            "target": str(live.get("target") or "hermes-exec"),
-                            "step": str(live.get("step") or "exec-approval"),
-                            "hard_line": "hard-line" if str(live.get("risk")) == "hard_line" else None,
-                        }
+                        return self._owner_action(live)
                 return None
 
             request_id = oai.register_from_approval_prompt(
@@ -762,11 +788,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 platform="telegram",
                 chat_type=str(getattr(source, "chat_type", "") or ""),
                 chat_id=str(getattr(source, "chat_id", "") or ""),
-                question=f"{description}: {command}",
-                target=str(approval_data.get("target") or "hermes-exec"),
-                step=str(approval_data.get("step") or "exec-approval"),
-                risk=str(approval_data.get("risk") or "low"),
-                issue_id=issue_id,
+                question=action["question"],
+                target=action["target"],
+                step=action["step"],
+                hard_line=action["hard_line"] or "",
+                issue_id=str(approval_data["issue_id"]).strip(),
                 ask_message_id=str(message_id or ""),
                 live_action=_live_action,
                 ttl_s=min(float(timeout_s), 24 * 3600) if timeout_s and float(timeout_s) > 0 else None,
@@ -783,8 +809,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from agent import owner_approval_intake as oai
         from tools.approval import observe_gateway_settle
 
-        def _clear(_reason: str = "") -> None:
-            oai.clear_pending_request(request_id)
+        def _clear(reason: str = "") -> None:
+            oai.settle_pending_request(request_id, answered=reason == "resolved")
 
         gateway_request_id = approval_data.get("request_id")
         session_key = self._ctx.session_key or ""
@@ -807,6 +833,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Redact credentials before display: the raw command string can carry secrets. Both the button and plain-text paths use this value.
         cmd = _redact_approval_command(approval_data.get("command", ""))
         desc = _redact_approval_command(approval_data.get("description")) or ea_default_reason_text()
+        shown = desc  # what the owner reads; the signed question stays free of the extra line
+        ref = self._owner_approval_ref(approval_data)
+        if ref is not None:
+            step = ref[1] if len(ref[1]) <= 40 else ref[1][:16] + "…"
+            shown = f"{desc}\nFor {ref[0]}, step {step}. To sign a yes by typing, reply to this message with yes and the command."
         flags = {k: approval_data.get(k, d) for k, d in (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
@@ -814,7 +845,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 fut = self._schedule(
                     adapter.send_exec_approval(
                         chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
-                        description=desc, metadata=ctx._status_thread_metadata,
+                        description=shown, metadata=ctx._status_thread_metadata,
                         request_id=approval_data.get("request_id"), **flags,
                     ),
                     "send_exec_approval scheduling error",
@@ -824,7 +855,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 outcome = _approval_send_outcome(fut, timeout=15)
                 if outcome == "sent":
                     self._register_owner_approval_request(
-                        approval_data, cmd, desc, getattr(fut.result(timeout=0), "message_id", None))
+                        approval_data, getattr(fut.result(timeout=0), "message_id", None))
                     # Without this, a card whose timer runs out keeps live buttons and nobody
                     # learns the command did NOT run (only the TUI registered a settle hook).
                     register_timeout_notice(
@@ -876,7 +907,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 logger.warning("Button-based approval failed, falling back to text: %s", e)
         # Plain-text prompt with the adapter's typed prefix (e.g. `!approve`): typed "/" is blocked
         # in Slack threads and reserved by Matrix clients.
-        msg = _format_exec_approval_fallback(cmd, desc, getattr(adapter, "typed_command_prefix", "/"), **flags)
+        msg = _format_exec_approval_fallback(cmd, shown, getattr(adapter, "typed_command_prefix", "/"), **flags)
         try:
             # Mark as approval prompt: WeCom routes it through the control lane and Telegram pushes it
             # in "important" mode (#132516). Never ``notify`` — A2A reads that as the turn-final reply.
@@ -888,7 +919,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 sent = fut.result(timeout=15)
                 if getattr(sent, "success", True) is not False:
                     self._register_owner_approval_request(
-                        approval_data, cmd, desc, getattr(sent, "message_id", None))
+                        approval_data, getattr(sent, "message_id", None))
                 # No card to edit on the text path: the prompt has no buttons to drop and carries
                 # the /approve instructions, so the timeout notice is posted as a new message.
                 register_timeout_notice(self, approval_data, command=cmd, card_message_id=None)

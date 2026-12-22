@@ -650,6 +650,7 @@ def test_bare_reply_after_intake_approval_never_resolves_blocked_prompt(env, mon
         _handle_deny_command=approve, _hm_owner_approval_reply=no_intake, _delivery_adapter_for=lambda s: None,
     )
     runner._owner_intake_pending = lambda source: Busy._owner_intake_pending(runner, source)
+    runner._withdraw_owner_approval = lambda event: Busy._withdraw_owner_approval(runner, event)
     monkeypatch.setattr(ta, "has_blocking_approval", lambda key: True)
     event = SimpleNamespace(allow_gateway_control=True, text=text,
                             source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id=env.owner))

@@ -670,6 +670,30 @@ class GatewayBusySessionMixin:
         # An approval just taken by intake leaves its exec prompt blocked: a later bare "yes" must not resolve it.
         return selection.pending is not None or selection.ambiguous or store.recently_decided(chat_id)
 
+    async def _withdraw_owner_approval(self, event: MessageEvent) -> None:
+        """Offer a message that arrives mid-turn to the owner-approval withdrawal check, and say what was cancelled.
+        The message itself still goes on: "stop" must also reach the running agent."""
+        raw = getattr(event, "raw_message", None)
+        if (raw is None or getattr(event, "internal", False) or not event.allow_gateway_control
+                or getattr(event.source, "platform", None) != Platform.TELEGRAM):
+            return
+        try:
+            from agent import owner_approval_intake as oai
+            now_fn = getattr(self, "_owner_approval_now", None)
+            outcome = await asyncio.to_thread(
+                oai.handle_withdrawal, raw,
+                getattr(self, "_owner_approval_pending_store", None) or oai.get_default_pending_store(),
+                config=getattr(self, "_owner_approval_config", None) or oai.load_intake_config(),
+                edited_override=bool(getattr(event, "edit_revision", None)),
+                http_post=getattr(self, "_owner_approval_http_post", None),
+                now=now_fn() if callable(now_fn) else None,
+            )
+            adapter = self._delivery_adapter_for(event.source) if outcome is not None else None
+            if outcome is not None and outcome.reply_text and adapter:
+                await self._send_busy_reply(event, adapter, outcome.reply_text, plain_anchor=True)
+        except Exception:
+            logger.warning("Owner approval withdrawal check failed", exc_info=True)
+
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.
 
@@ -678,6 +702,7 @@ class GatewayBusySessionMixin:
         # A bare "yes" while blocked on a dangerous-command approval must reach the approval handler,
         # not queue behind a turn that can't start until it resolves (auto-deny deadlock). Gated on
         # has_blocking_approval so a conversational "yes" never fires a command.
+        await self._withdraw_owner_approval(event)
         try:
             from tools.approval import has_blocking_approval
             # --- Approval response routing (#46866) --- When the agent is blocked waiting for a

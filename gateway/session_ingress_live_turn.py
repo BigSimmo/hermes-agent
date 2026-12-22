@@ -64,6 +64,9 @@ def was_consumed(event) -> bool:
 async def _route(runner, event) -> bool:
     source = event.source
     key = runner._session_key_for_source(source)
+    if runner._is_session_running(key):
+        # Before the intercepts, which would consume it: "stop" must also reach the running agent.
+        await runner._withdraw_owner_approval(event)
     reply = await runner._hm_pending_reply_intercepts(event, source, key)
     if reply is not None:
         event._consumer_reply = reply or None

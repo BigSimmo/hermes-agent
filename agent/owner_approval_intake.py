@@ -96,6 +96,9 @@ class PendingOwnerRequest:
     issue_id: str
     hard_line: Optional[str] = None
     ask_message_id: str = ""
+    expires_at: str = ""
+    action_digest: str = ""
+    expected_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,7 @@ class PendingSelection:
 
     pending: Optional[PendingOwnerRequest] = None
     ambiguous: bool = False
+    pending_count: int = 0
 
 
 def _utcnow() -> dt.datetime:
@@ -191,10 +195,10 @@ class PendingRequestStore:
         if reply_str:
             for req in matches:
                 if (req.ask_message_id and req.ask_message_id == reply_str) or req.request_id == reply_str:
-                    return PendingSelection(pending=req)
+                    return PendingSelection(pending=req, pending_count=len(matches))
         if len(matches) == 1:
-            return PendingSelection(pending=matches[0])
-        return PendingSelection(ambiguous=True)
+            return PendingSelection(pending=matches[0], pending_count=1)
+        return PendingSelection(ambiguous=True, pending_count=len(matches))
 
     def get_for_chat(
         self,
@@ -289,10 +293,43 @@ def register_from_approval_prompt(
 
 
 _YES_NO_RE = re.compile(
-    r"^\s*(yes|yeah|yep|yup|y|ok|okay|sure|approve|approved|go ahead|do it|confirm|confirmed|"
+    r"^\s*(?:(?:i\s+)?approve[ds]?|yes|yeah|yep|yup|y|ok|okay|sure|go ahead|do it|confirm|confirmed|"
+    r"please\s+(?:merge|approve|go ahead|proceed|do)|"
     r"no|nope|nah|n|deny|denied|reject|cancel|stop|don't|dont|do not)\b",
     re.IGNORECASE,
 )
+_BARE_AFFIRMATIVE_RE = re.compile(r"^\s*(?:yes|yep|yeah|y|ok|okay|sure)[.!]?\s*$", re.IGNORECASE)
+_PR_NUM_RE = re.compile(r"\bpr[\s#-]*(\d+)\b", re.IGNORECASE)
+_NAME_FILLER = frozenset(
+    "please confirm confirmed this that these those want wants should would could with from your have "
+    "will okay sure approve approved approval about into them then than there here what which when ahead proceed "
+    "just also make need needs like right today thanks thank yes yeah agree agreed fine good great allow allowed "
+    "you are were been being does done doing able going happy request requested action step".split()
+)
+
+
+def _match_words(text: str) -> set[str]:
+    base = {w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) >= 4 and w not in _NAME_FILLER}
+    return base | {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text or "")}
+
+
+def _names_request(text: Any, req: PendingOwnerRequest) -> bool:
+    if not isinstance(text, str):
+        return False
+    said_prs = {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(text)}
+    target_prs = {f"pr{m.group(1)}" for m in _PR_NUM_RE.finditer(f"{req.target} {req.question}")}
+    if said_prs and not (said_prs & target_prs):
+        return False
+    said = _match_words(text)
+    for whole in (req.target, req.step):
+        parts = _match_words(whole)
+        if parts and parts <= said:
+            return True
+    return len(_match_words(req.question) & said) >= 2
+
+
+def _is_bare_affirmative(text: Any) -> bool:
+    return isinstance(text, str) and bool(_BARE_AFFIRMATIVE_RE.match(text))
 
 
 def looks_like_yes_no(text: Any) -> bool:
@@ -794,6 +831,7 @@ def _handle_telegram_update_inner(
     paperclip_sink: Optional[SinkFn] = None,
     hub_sink: Optional[SinkFn] = None,
     now: Optional[dt.datetime] = None,
+    pending_count: int = 1,
 ) -> IntakeOutcome:
     """Process one RAW Telegram update against a pending owner request via ``channel_approval.take_approval``."""
     if not config.enabled:
@@ -845,6 +883,8 @@ def _handle_telegram_update_inner(
         question=pending.question,
         asked_by=pending.asked_by,
         hard_line=pending.hard_line,
+        expires_at=pending.expires_at,
+        action_digest=pending.action_digest,
     )
 
     try:
@@ -859,6 +899,8 @@ def _handle_telegram_update_inner(
             key_id=config.key_id,
             bot_ids=frozenset(config.bot_ids),
             now=now,
+            pending_count=pending_count,
+            expected_digest=str(pending.expected_digest or pending.action_digest),
         )
     except ca.Declined as exc:
         # Log ONLY the refusal code — never the owner's words.
@@ -933,8 +975,32 @@ def handle_chat_update(
         )
         if not replies_to_pending and not looks_like_yes_no(text):
             return None
+        if not replies_to_pending and not sel.ambiguous and _is_bare_affirmative(text):
+            # Bare ok/yes/sure without a direct reply link is normal chat (neither yes nor no).
+            return None
         if sel.ambiguous:
-            if not is_bare_yes_no(text):
+            candidates = [
+                req
+                for req in store.list_pending()
+                if req.channel == "telegram" and req.chat_id == chat_id and _names_request(text, req)
+            ]
+            if len(candidates) == 1:
+                chosen = candidates[0]
+                outcome = handle_telegram_update(raw_update, chosen, config=config, pending_count=1, **kwargs)
+                if outcome.status == "accepted":
+                    store.clear(chosen.request_id)
+                return outcome
+            if not is_bare_yes_no(text) and not (
+                isinstance(text, str)
+                and "?" not in text
+                and re.match(
+                    r"^\s*(?:i\s+approve|yes,?\s+go\s+ahead|yes,?\s+no\s+need\s+to\s+ask(?:\s+me)?\s+again"
+                    r"|please\s+(?:merge|approve|go\s+ahead|proceed))\b",
+                    text.strip(),
+                    re.IGNORECASE,
+                )
+                and not re.search(r"\b(?:but|if|once|when|not|don'?t|won'?t|can'?t|which)\b", text, re.IGNORECASE)
+            ):
                 return None
             logger.info("Owner approval intake declined (code=ambiguous-pending)")
             return IntakeOutcome(
@@ -945,7 +1011,9 @@ def handle_chat_update(
                     "so I can record the right approval."
                 ),
             )
-        outcome = handle_telegram_update(raw_update, sel.pending, config=config, **kwargs)
+        outcome = handle_telegram_update(
+            raw_update, sel.pending, config=config, pending_count=max(sel.pending_count, 1), **kwargs
+        )
         if outcome.status == "accepted":
             store.clear(sel.pending.request_id)
         return outcome

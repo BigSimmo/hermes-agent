@@ -1,0 +1,208 @@
+"""Shared Items 11 & 12 phrase matrix tests for agent/owner_approval_intake.py."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from agent import owner_approval_intake as oai
+
+FIXTURE_PATH = Path(__file__).parent / "fixtures" / "approval_phrase_matrix.json"
+NOW = dt.datetime(2026, 12, 19, 10, 30, 0, tzinfo=dt.timezone.utc)
+
+
+def _find_ai_rules_dir() -> str:
+    for env_key in ("AI_RULES_DIR", "AI_RULES_GUARD_DIR"):
+        candidate = os.environ.get(env_key, "").strip()
+        if candidate and (Path(candidate) / "channel_approval.py").is_file():
+            return candidate
+    return ""
+
+
+AI_RULES_DIR = _find_ai_rules_dir()
+requires_ai_rules = pytest.mark.skipif(not AI_RULES_DIR, reason="set AI_RULES_DIR")
+
+
+def _write_key(path: Path) -> Ed25519PrivateKey:
+    key = Ed25519PrivateKey.generate()
+    path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    return key
+
+
+@pytest.fixture
+def env(tmp_path: Path):
+    data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    owner = data["synthetic_owner_id"]
+    key_path = tmp_path / "key.pem"
+    _write_key(key_path)
+    allow_path = tmp_path / "allow.json"
+    allow_path.write_text(json.dumps({"telegram": [owner]}), encoding="utf-8")
+    store_path = tmp_path / "records.jsonl"
+    sent: list[dict[str, Any]] = []
+    cfg = oai.OwnerIntakeConfig(
+        enabled=True,
+        taken_by="hermes-local",
+        ai_rules_path=AI_RULES_DIR,
+        allowlist_path=str(allow_path),
+        signing_key_path=str(key_path),
+        key_id="k1",
+        record_store_path=str(store_path),
+        paperclip_endpoint="https://paperclip.example.invalid",
+        bot_ids=(data["synthetic_bot_id"],),
+    )
+    return SimpleNamespace(data=data, owner=owner, cfg=cfg, sent=sent, store_path=store_path)
+
+
+def _tg_msg(text: str, *, owner: str, msg_id: int, date_epoch: int, reply_to_msg_id: str = "", **kw: Any) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+        "message_id": msg_id,
+        "from": {"id": kw.get("sender_id", owner), "is_bot": False},
+        "chat": {"id": kw.get("chat_id", owner), "type": "private"},
+        "date": date_epoch,
+        "text": text,
+    }
+    if reply_to_msg_id:
+        msg["reply_to_message"] = {"message_id": reply_to_msg_id}
+    if kw.get("forwarded"):
+        msg["forward_origin"] = {"type": "user", "date": date_epoch - 10}
+    if kw.get("via_bot"):
+        msg["via_bot"] = {"id": int(kw.get("bot_id", "555555555")), "is_bot": True}
+    if kw.get("edited"):
+        msg["edit_date"] = date_epoch + 1
+    return {"update_id": 1000 + msg_id, "message": msg}
+
+
+def test_bare_yes_without_reply_is_normal_chat_not_approval(env):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(
+        oai.PendingOwnerRequest(
+            request_id="req1",
+            channel="telegram",
+            chat_id=env.owner,
+            asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(),
+            target="pr-12",
+            step="merge",
+            question="Merge PR 12?",
+            asked_by="hermes-local",
+            issue_id="JOSA-9999",
+            ask_message_id="40",
+        )
+    )
+    for idx, word in enumerate(("ok", "yes", "sure"), start=1):
+        upd = _tg_msg(word, owner=env.owner, msg_id=idx, date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()))
+        assert oai.handle_chat_update(upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW) is None, word
+    assert len(store.list_pending()) == 1
+
+
+@requires_ai_rules
+def test_shared_phrase_matrix_via_handle_chat_update(env):
+    base = env.data["base_request"]
+    owner = env.owner
+    for idx, case in enumerate(env.data["cases"], start=1):
+        store = oai.PendingRequestStore(clock=lambda: NOW)
+        asked_at = (NOW - dt.timedelta(hours=2) if case.get("expired") else NOW - dt.timedelta(minutes=2)).isoformat()
+        req_kwargs: dict[str, Any] = dict(
+            request_id=base["request_id"],
+            channel="telegram",
+            chat_id=owner,
+            asked_at=asked_at,
+            target=case.get("target", base["target"]),
+            step=case.get("step", base["step"]),
+            question=case.get("question", base["question"]),
+            asked_by="hermes-local",
+            issue_id="JOSA-9999",
+            hard_line=case.get("hard_line", base["hard_line"]),
+            ask_message_id="40",
+        )
+        if case.get("expired"):
+            req_kwargs["expires_at"] = (NOW - dt.timedelta(minutes=5)).isoformat()
+        if "action_digest" in case:
+            req_kwargs["action_digest"] = case["action_digest"]
+        if "expected_digest" in case:
+            req_kwargs["expected_digest"] = case["expected_digest"]
+        store.register(oai.PendingOwnerRequest(**req_kwargs))
+        if case.get("pending_count", 1) > 1:
+            store.register(
+                oai.PendingOwnerRequest(
+                    request_id="req2",
+                    channel="telegram",
+                    chat_id=owner,
+                    asked_at=asked_at,
+                    target="other-svc",
+                    step="restart",
+                    question="Restart other service?",
+                    asked_by="hermes-local",
+                    issue_id="JOSA-9998",
+                    ask_message_id="41",
+                )
+            )
+        reply_msg_id = "40" if case.get("reply_to") == "req1" else ("99" if case.get("reply_to") else "")
+        sent_epoch = int((NOW + dt.timedelta(seconds=case.get("sent_offset_s", -60))).timestamp())
+        upd = _tg_msg(
+            case["text"],
+            owner=owner,
+            msg_id=idx,
+            date_epoch=sent_epoch,
+            reply_to_msg_id=reply_msg_id,
+            sender_id=case.get("sender_id", owner),
+            chat_id=case.get("chat_id", owner),
+            forwarded=case.get("forwarded", False),
+            via_bot=case.get("via_bot", False),
+            bot_id=env.data["synthetic_bot_id"],
+            edited=case.get("edited", False),
+        )
+        # Fresh record store per case so matrix checks phrase/event rules independently.
+        case_store = env.store_path.parent / f"records-{idx}.jsonl"
+        case_cfg = oai.OwnerIntakeConfig(**{**env.cfg.__dict__, "record_store_path": str(case_store)})
+        outcome = oai.handle_chat_update(
+            upd,
+            store,
+            config=case_cfg,
+            inbound=case.get("inbound", True),
+            paperclip_sink=env.sent.append,
+            now=NOW,
+        )
+        if case["expect"] == "accept":
+            assert outcome is not None and outcome.status == "accepted", case["id"]
+            assert outcome.record["risk"] == case["risk"], case["id"]
+        else:
+            # Bare unlinked words return None (treated as normal chat); all other refusals return declined.
+            assert outcome is None or outcome.status == "declined", f"{case['id']}: {outcome}"
+            assert not case_store.exists() or case_store.read_text(encoding="utf-8").strip() == "", case["id"]
+
+
+def test_two_waiting_requests_refuse_unlinked_i_approve(env):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    for rid, mid, target in (("req1", "40", "pr-12"), ("req2", "41", "other-svc")):
+        store.register(
+            oai.PendingOwnerRequest(
+                request_id=rid,
+                channel="telegram",
+                chat_id=env.owner,
+                asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(),
+                target=target,
+                step="merge",
+                question=f"Approve {target}?",
+                asked_by="hermes-local",
+                issue_id="JOSA-9999",
+                ask_message_id=mid,
+            )
+        )
+    upd = _tg_msg("I approve", owner=env.owner, msg_id=10, date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()))
+    outcome = oai.handle_chat_update(upd, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert outcome is not None and outcome.status == "declined" and outcome.code == "ambiguous-pending"
+    assert len(store.list_pending()) == 2

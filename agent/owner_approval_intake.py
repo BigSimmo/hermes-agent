@@ -500,6 +500,63 @@ def _names_operation(text: Any, req: PendingOwnerRequest) -> bool:
     return all(tok in said_tokens for tok in step_tokens)
 
 
+# Owner replies are read allow-shaped: these only ever decline more than the shared ai-rules check.
+_NO_ASK_AGAIN_RE = re.compile(r"\b(?:no need to|don['\u2019]?t need to) ask(?: me)? again\b", re.IGNORECASE)
+_DOUBT_RE = re.compile(
+    r"\b(?:if|once|when|whenever|unless|assuming|provided|pending|after|until|before|but|instead|actually|except"
+    r"|however|though|only|keep|not|no|nope|nah|dont|wont|cant|never|stop|wait|hold|cancel|later|maybe|unsure|undo)\b"
+    r"|n['\u2019]t\b|\b(?:other|another|different)\s+(?:repo(?:sitory)?|branch|one|service|server)\b",
+    re.IGNORECASE,
+)
+_QUOTED_RE = re.compile(
+    r"^\s*[>'\u2018]|[\"\u201c\u201d]|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_STEPS = frozenset({"delete", "drop", "destroy", "wipe", "purge", "remove", "truncate", "erase"})
+_STRICT_FILLER = frozenset(
+    "yes yeah yep yup y ok okay sure i approve approved confirm confirmed go ahead do it please proceed "
+    "the a an this that for to of now".split()
+)
+
+
+def _exact_target_re(target: str) -> re.Pattern[str]:
+    """The whole target as typed: never a piece of a longer name such as ``prod-db-backup``."""
+    body = r"\s+".join(re.escape(part) for part in target.split())
+    return re.compile(rf"(?<![\w./\\-]){body}(?![\w\\-]|[./]\w)", re.IGNORECASE)
+
+
+def _has_doubt(text: str, target: str) -> bool:
+    """A question, quote, negation, contrast or condition anywhere outside links and the target itself."""
+    rest = _LINK_RE.sub(" ", text or "")
+    if target.strip():
+        rest = _exact_target_re(target).sub(" ", rest)
+    rest = _NO_ASK_AGAIN_RE.sub(" ", rest)
+    return "?" in rest or bool(_QUOTED_RE.search(rest) or _DOUBT_RE.search(rest))
+
+
+def _is_plain_destructive_approval(text: str, req: PendingOwnerRequest) -> bool:
+    """Affirmation, operation and exact target, with nothing else of substance."""
+    rest = _NO_ASK_AGAIN_RE.sub(" ", text or "").lower()
+    target = (req.target or "").strip()
+    known = {n for _, _, n in _pr_refs(target)[0]}
+    named = bool(target) and bool(_exact_target_re(target).search(rest))
+    if named:
+        rest = _exact_target_re(target).sub(" ", rest)
+    if known and known <= {n for _, _, n in _pr_refs(rest)[0]}:
+        named, rest = True, _pr_refs(rest)[1]
+    if not named:
+        return False
+    # The question's own words are allowed only when repeated whole and in order.
+    asked = re.findall(r"[a-z0-9]+", _exact_target_re(target).sub(" ", (req.question or "").lower()))
+    if len(asked) >= 2:
+        rest = re.sub(r"(?<![\w-])" + r"\s+".join(asked) + r"(?![\w-])", " ", rest)
+    step = re.findall(r"[a-z0-9]+", (req.step or "").lower())
+    if "send" in step:  # "... to Dr Smith" at the very end of a send approval
+        rest = re.sub(r"\bto\s+(?:dr|prof|mr|mrs|ms)\.?\s+[a-z]+\s*[.!]?\s*$", " ", rest)
+    words = [w.strip(",.!:;") for w in rest.split()]
+    return all(not w or w in _STRICT_FILLER or w in step for w in words)
+
+
 def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool = True) -> bool:
     """True only when the words identify this request: its PR number(s), its whole non-generic target,
     or (one request waiting, not a hard line) its specific step. Hard lines also require the requested
@@ -511,8 +568,11 @@ def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool
     known = {n for _, _, n in _pr_refs(req.target)[0]}
     if known and known <= {n for _, _, n in _pr_refs(text)[0]}:
         return True
+    target = (req.target or "").strip()
+    if target and target.lower() not in _GENERIC_NAMES and _exact_target_re(target).search(text):
+        return True
     said = " " + " ".join(re.findall(r"[a-z0-9]+", text.lower())) + " "
-    wholes = [req.target]
+    wholes = []
     if allow_step_only and not req.hard_line:
         wholes.append(req.step)
     for whole in wholes:
@@ -1155,6 +1215,12 @@ def _handle_telegram_update_inner(
             raise ca.Declined("hard-line-needs-explicit-words", "a hard line must name the exact operation and target")
         if not direct_reply and not named:
             raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
+        # Both modes: finally, the reply itself must be free of doubt; destructive ones must also be plain.
+        step_words = set(re.findall(r"[a-z]+", (pending.step or "").lower()))
+        if _has_doubt(ev.text, pending.target or ""):
+            raise ca.Declined("not-affirmative", "question, quote, negation, contrast or condition")
+        if (hard_line or step_words & _DESTRUCTIVE_STEPS) and not _is_plain_destructive_approval(ev.text, pending):
+            raise ca.Declined("hard-line-needs-explicit-words", "only the operation and exact target may be named")
         record = ca.take_approval(ev, ca_pending, **take_kwargs)
     except ca.Declined as exc:
         # Log ONLY the refusal code — never the owner's words.

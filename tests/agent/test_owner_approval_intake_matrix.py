@@ -482,3 +482,85 @@ def test_hard_line_requires_matching_operation_and_exact_target_via_handle_chat_
         assert out.code == "hard-line-needs-explicit-words"
         assert out.record is None
         assert env.sent == []
+
+
+def _legacy_dependency(monkeypatch):
+    """Present the pre-#780 signature with no upstream checks, so only the local rules can refuse."""
+    ca = oai.load_channel_approval(AI_RULES_DIR)
+    real_take = ca.take_approval
+
+    def legacy_take(ev, pending, *, taken_by, allowlist, signer, store, sinks, key_id, bot_ids, now):
+        return real_take(ev, pending, taken_by=taken_by, allowlist=allowlist, signer=signer,
+                         store=store, sinks=sinks, key_id=key_id, bot_ids=bot_ids, now=now)
+
+    monkeypatch.setattr(ca, "take_approval", legacy_take)
+    monkeypatch.setattr(ca, "check_event", lambda *a, **k: "low", raising=False)
+    monkeypatch.setattr(oai, "load_channel_approval", lambda _p: ca)
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("force_compat", [False, True], ids=["installed", "compat"])
+@pytest.mark.parametrize("linked", [True, False], ids=["linked", "unlinked"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "approve delete prod-db-backup",
+        "approve delete old-prod-db",
+        "approve delete billing-prod-db",
+        "approve delete staging-db instead of prod-db",
+        "yes but keep prod-db, delete staging-db",
+        "approve delete prod-db, actually keep it",
+        "approve delete prod-db if the backup succeeded",
+        "ok delete prod-db?",
+        "approve delete prod-db unless it has data",
+        "\"approve delete prod-db\"",
+        "> approve delete prod-db",
+        "Josh said: approve delete prod-db",
+        "approve delete prod-db and staging-db",
+        "approve delete prod-db replica",
+    ],
+)
+def test_destructive_reply_must_be_plain(env, monkeypatch, force_compat, linked, text):
+    if force_compat:
+        _legacy_dependency(monkeypatch)
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="req-d", channel="telegram", chat_id=env.owner,
+        asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(), target="prod-db", step="delete",
+        question="Delete prod-db?", asked_by="hermes-local", issue_id="JOSA-9999",
+        hard_line="unrecoverable-delete", ask_message_id="77",
+    ))
+    msg = _tg_msg(text, owner=env.owner, msg_id=130, reply_to_msg_id="77" if linked else "",
+                  date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()))
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is None or out.status == "declined", out
+    assert env.sent == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("force_compat", [False, True], ids=["installed", "compat"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "approve merge PR 12 if tests pass",
+        "ok merge PR 12?",
+        "yes, merge PR 12 unless CI is red",
+        "\"yes, merge PR 12\"",
+        "yes, merge PR 12 but not yet",
+        ":approve merge PR 12 on other repo",
+    ],
+)
+def test_doubtful_reply_is_declined_for_any_request(env, monkeypatch, force_compat, text):
+    if force_compat:
+        _legacy_dependency(monkeypatch)
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="req-m", channel="telegram", chat_id=env.owner,
+        asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(), target="pr-12", step="merge",
+        question="Merge PR 12?", asked_by="hermes-local", issue_id="JOSA-9999", ask_message_id="77",
+    ))
+    msg = _tg_msg(text, owner=env.owner, msg_id=131, reply_to_msg_id="77",
+                  date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()))
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is None or out.status == "declined", out
+    assert env.sent == []

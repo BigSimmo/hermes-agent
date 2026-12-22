@@ -324,7 +324,7 @@ def register_from_approval_prompt(
             hard_line=eff_hard_line,
             ask_message_id=str(ask_message_id or ""),
             action_digest=digest,
-            expected_digest=digest,
+            expected_digest="",
         )
         ttl = dt.timedelta(seconds=ttl_s) if ttl_s is not None and ttl_s > 0 else None
         (store or _DEFAULT_PENDING_STORE).register(request, ttl=ttl)
@@ -375,7 +375,7 @@ def _explicit_target_conflict(text: Any, req: PendingOwnerRequest) -> bool:
     said = _pr_refs(text)
     if not said:
         return False
-    known = _pr_refs(f"{req.target} {req.question}")
+    known = _pr_refs(req.target)
     for s_owner, s_repo, s_num in said:
         matched = False
         for k_owner, k_repo, k_num in known:
@@ -988,8 +988,8 @@ def _handle_telegram_update_inner(
     elif expected_digest:
         eff_expected_digest = str(expected_digest)
     else:
-        # Never copy pending.action_digest as its own expectation (that turns mismatch detection into a tautology).
-        eff_expected_digest = str(pending.expected_digest or "")
+        # Digest-bound requests require an independent live current_action or explicit expected_digest from the caller.
+        eff_expected_digest = ""
     eff_now = now or _utcnow()
     take_kwargs: dict[str, Any] = dict(
         taken_by=config.taken_by,

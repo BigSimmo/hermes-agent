@@ -1174,7 +1174,7 @@ class GatewayBusySessionMixin:
         if args.lower() in {"off", "resume", "stop", "disengage"}:
             if estop.disengage():
                 return t("gateway.pause.resumed")
-            return t("gateway.pause.not_paused")
+            return estop.paused_reply() or t("gateway.pause.not_paused")  # A stop file may be stuck.
         state = estop.get_state()
         if state is not None and not args:
             suffix = t("gateway.pause.reason_suffix", reason=state.get("reason")) if state.get("reason") else ""

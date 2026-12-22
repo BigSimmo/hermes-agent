@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 
 import pytest
 
@@ -255,11 +256,92 @@ def test_is_engaged_fails_safe_on_stat_error(hermes_home, monkeypatch):
     hold even when HERMES_HOME is misbehaving, matching the module's
     corrupt-sentinel doctrine."""
     class _BoomPath:
-        def exists(self):
+        def lstat(self):
             raise OSError("permission denied")
 
     monkeypatch.setattr(estop, "sentinel_path", lambda: _BoomPath())
     assert estop.is_engaged() is True
+
+
+@pytest.mark.parametrize("how", ["folder_loop", "dangling_link", "refused"])
+def test_sentinel_that_cannot_be_opened_still_pauses(tmp_path, monkeypatch, capsys, how):
+    """Real paths, not a double: ``Path.exists()`` hides these errors from Python 3.14 on."""
+    home = tmp_path / "home"
+    if how == "folder_loop":
+        home.symlink_to(home)
+    else:
+        home.mkdir()
+    if how == "dangling_link":
+        (home / "ESTOP").symlink_to(tmp_path / "gone")
+    if how == "refused":
+        import os
+        real = os.lstat
+
+        def refuse(path, *args, **kwargs):
+            if str(path).endswith("ESTOP"):
+                raise PermissionError(13, "refused")
+            return real(path, *args, **kwargs)
+
+        real_stat = os.stat
+        monkeypatch.setattr(os, "lstat", refuse)
+        monkeypatch.setattr(os, "stat", lambda p, *a, **k: refuse(p, *a, **k) if str(p).endswith("ESTOP") else real_stat(p, *a, **k))
+        monkeypatch.setattr(type(home), "unlink", lambda self, *a, **k: refuse(self))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    estop._logged_components.clear()
+
+    assert estop.is_engaged() is True
+    assert estop.get_state() == {"reason": None, "engaged_at": None}
+    assert estop.paused_reply() is not None
+    from hermes_cli.subcommands.pause import cmd_resume
+    if how == "dangling_link":
+        assert cmd_resume(argparse.Namespace()) == 0
+        assert estop.is_engaged() is False
+    else:
+        assert cmd_resume(argparse.Namespace()) == 1
+        assert "Still paused" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stuck", ["profile", "root"])
+def test_resume_with_one_of_two_stop_files_stuck_says_still_paused(tmp_path, monkeypatch, capsys, stuck):
+    """A profile's own file and the fleet root's: removing just one is not a resume."""
+    files = {"profile": tmp_path / "home" / "ESTOP", "root": tmp_path / "root" / "ESTOP"}
+    for file in files.values():
+        file.parent.mkdir()
+        file.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(estop, "_candidate_sentinel_paths", lambda: list(files.values()))
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self == files[stuck]:
+            raise PermissionError(13, "refused")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    from hermes_cli.subcommands.pause import cmd_resume
+    assert cmd_resume(argparse.Namespace()) == 1
+    out = capsys.readouterr().out
+    assert "Still paused" in out and str(files[stuck]) in out and "resumed" not in out
+    assert estop.is_engaged() is True
+    from gateway.run_busy import GatewayBusySessionMixin
+    for file in files.values():
+        file.write_text("{}", encoding="utf-8")
+    event = _FakeEvent()
+    event.get_command_args = lambda: "off"
+    import asyncio
+    reply = asyncio.run(GatewayBusySessionMixin._handle_pause_command(None, event))
+    assert "is paused" in reply
+
+    monkeypatch.setattr(Path, "unlink", real)
+    assert cmd_resume(argparse.Namespace()) == 0
+    assert estop.is_engaged() is False
+
+
+def test_missing_home_is_not_a_stop(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "never-made"))
+    assert estop.is_engaged() is False
+    (tmp_path / "a-file").write_text("x", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "a-file"))
+    assert estop.is_engaged() is False
 
 
 class _FakeCmdEvent(_FakeEvent):

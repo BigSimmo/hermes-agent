@@ -49,12 +49,22 @@ def _candidate_sentinel_paths() -> list:
     return [primary, root] if distinct else [primary]
 
 
+def _present(path) -> bool:
+    """True unless ``path`` is certainly absent; any other stat error is raised. ``Path.exists()`` will not
+    do: from Python 3.14 it answers False on every error, so a sentinel nobody may open read as "not paused"."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def is_engaged() -> bool:
     """True if ANY candidate sentinel exists; fail SAFE (True) on stat errors."""
     saw_stat_error = False
     for path in _candidate_sentinel_paths():
         try:
-            if path.exists():
+            if _present(path):
                 return True
         except OSError:
             saw_stat_error = True
@@ -75,7 +85,8 @@ def engage(reason: Optional[str] = None) -> Path:
 
 
 def disengage() -> bool:
-    """Remove every visible sentinel (process-local and fleet-root)."""
+    """Remove every visible sentinel (process-local and fleet-root). True only if one was
+    removed and none is left: with one still there Hermes stays paused."""
     lifted = False
     for path in _candidate_sentinel_paths():
         try:
@@ -83,7 +94,19 @@ def disengage() -> bool:
             lifted = True
         except (OSError, AttributeError):
             continue
-    return lifted
+    return lifted and not is_engaged()
+
+
+def remaining_sentinels() -> list:
+    """The stop files that still hold Hermes: there, or impossible to check."""
+    left = []
+    for path in _candidate_sentinel_paths():
+        try:
+            if _present(path):
+                left.append(path)
+        except OSError:
+            left.append(path)
+    return left
 
 
 def get_state() -> Optional[dict]:
@@ -95,7 +118,7 @@ def get_state() -> Optional[dict]:
     found = False
     for path in _candidate_sentinel_paths():
         try:
-            if not path.exists():
+            if not _present(path):
                 continue
         except OSError:
             return state

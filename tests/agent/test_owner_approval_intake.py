@@ -447,8 +447,18 @@ def test_hard_line_bare_yes_refused_and_explicit_words_accepted(intake_env, capl
     logged = "\n".join(r.getMessage() for r in caplog.records)
     assert "hard-line-needs-explicit-words" in logged
 
+    # Question words alone never identify a request, even for a hard line.
+    unlinked = oai.handle_telegram_update(
+        _tg_update(text="Yes, send the WA Health reply to Dr Smith", message_id=52),
+        hard_pending,
+        config=cfg,
+        http_post=intake_env.http_post,
+        now=NOW,
+    )
+    assert unlinked.code == "not-linked-to-request" and unlinked.record is None
+
     accepted = oai.handle_telegram_update(
-        _tg_update(text="Yes, send the WA Health reply to Dr Smith", message_id=51),
+        _tg_update(text="Yes, send the WA Health reply to Dr Smith", message_id=51, reply_to_message={"message_id": 40}),
         hard_pending,
         config=cfg,
         http_post=intake_env.http_post,
@@ -1018,3 +1028,55 @@ def test_hook_registered_request_checks_the_live_gateway_approval(monkeypatch, c
                        "reply_to_message": {"message_id": "555"}}}
     assert oai.handle_chat_update(msg, store, config=oai.OwnerIntakeConfig(enabled=True)) is not None
     assert seen == [change is None]
+
+
+@pytest.mark.parametrize("text", ["yes", "ok", "approve", "always"])
+def test_unlinked_affirmative_never_reaches_legacy_approval_while_owner_request_waits(monkeypatch, text):
+    import asyncio
+    import tools.approval as ta
+    from gateway.run_busy import GatewayBusySessionMixin as Busy
+
+    store = oai.PendingRequestStore()
+    store.register(oai.PendingOwnerRequest(
+        request_id="r1", channel="telegram", chat_id=OWNER_ID, asked_at=oai._utcnow().isoformat(),
+        target="hermes-exec", step="exec-approval", question="d: ls", asked_by="hermes-local", issue_id="JOSA-9",
+    ))
+    approved: list[str] = []
+
+    async def approve(event):
+        approved.append(event.text)
+
+    async def no_intake(event, source):
+        return None
+
+    runner = SimpleNamespace(
+        _owner_approval_config=oai.OwnerIntakeConfig(enabled=True), _owner_approval_pending_store=store,
+        _plaintext_approval_words=lambda: {text: ("approve", "")}, _handle_approve_command=approve,
+        _handle_deny_command=approve, _hm_owner_approval_reply=no_intake, _delivery_adapter_for=lambda s: None,
+    )
+    runner._owner_intake_pending = lambda source: Busy._owner_intake_pending(runner, source)
+    monkeypatch.setattr(ta, "has_blocking_approval", lambda key: True)
+    event = SimpleNamespace(allow_gateway_control=True, text=text,
+                            source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id=OWNER_ID))
+    assert asyncio.run(Busy._route_plaintext_approval_while_busy(runner, event, "sk")) is False
+    assert approved == []
+    store.clear("r1")
+    assert asyncio.run(Busy._route_plaintext_approval_while_busy(runner, event, "sk")) is True
+    assert len(approved) == 1
+
+
+@pytest.mark.parametrize("text,target,step,hard,expected", [
+    ("yes go ahead with the merge", "BigSimmo/x#12", "merge", None, False),
+    ("yes restart test service", "hermes-exec", "exec-approval", None, False),
+    ("approve hermes exec approval", "hermes-exec", "exec-approval", None, False),
+    ("yes, restart it", "test-service-x", "restart", "hard-line", False),
+    ("yes, restart it", "test-service-x", "restart", None, True),
+    ("yes, restart test-service-x", "test-service-x", "restart", "hard-line", True),
+    ("please merge PR 12", "BigSimmo/x#12", "merge", None, True),
+])
+def test_only_real_identification_names_a_request(text, target, step, hard, expected):
+    req = oai.PendingOwnerRequest(
+        request_id="r", channel="telegram", chat_id=OWNER_ID, asked_at="", target=target, step=step,
+        question="Restart test service X?", asked_by="hermes-local", issue_id="JOSA-9", hard_line=hard,
+    )
+    assert oai._names_request(text, req) is expected

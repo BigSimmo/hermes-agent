@@ -466,18 +466,30 @@ def _explicit_target_conflict(text: Any, req: PendingOwnerRequest) -> bool:
     return bool(known) and any(int(n) not in allowed for n in re.findall(r"\d+", rest))
 
 
+# Placeholders and bare verbs that any request could carry: naming one identifies nothing.
+_GENERIC_NAMES = frozenset({
+    "hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run", "merge", "deploy",
+    "send", "delete", "push", "release", "publish",
+})
+
+
 def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool = True) -> bool:
-    if not isinstance(text, str):
+    """True only when the words identify this request: its PR number(s), its whole non-generic target,
+    or (one request waiting, not a hard line) its specific step. Question words never identify."""
+    if not isinstance(text, str) or _explicit_target_conflict(text, req):
         return False
-    if _explicit_target_conflict(text, req):
-        return False
-    said = _match_words(text)
-    wholes = (req.target, req.step) if allow_step_only else (req.target,)
+    known = {n for _, _, n in _pr_refs(req.target)[0]}
+    if known and known <= {n for _, _, n in _pr_refs(text)[0]}:
+        return True
+    said = " " + " ".join(re.findall(r"[a-z0-9]+", text.lower())) + " "
+    wholes = [req.target]
+    if allow_step_only and not req.hard_line:
+        wholes.append(req.step)
     for whole in wholes:
-        parts = _match_words(whole)
-        if parts and parts <= said:
+        parts = re.findall(r"[a-z0-9]+", (whole or "").lower())
+        if parts and str(whole).strip().lower() not in _GENERIC_NAMES and f" {' '.join(parts)} " in said:
             return True
-    return len(_match_words(req.question) & said) >= 2
+    return False
 
 
 def _is_bare_affirmative(text: Any) -> bool:
@@ -1085,9 +1097,16 @@ def _handle_telegram_update_inner(
 
     try:
         # Support current ai-rules main (without #780 fields/kwargs) while failing closed on every Item 11/12 rule.
+        direct_reply = bool(ev.reply_to and ev.reply_to == pending.request_id)
+        if hasattr(ca, "check_event"):
+            check_params = inspect.signature(ca.check_event).parameters
+            ca.check_event(
+                ev, ca_pending, allowlist=allowlist, bot_ids=frozenset(config.bot_ids), now=now,
+                **{k: take_kwargs[k] for k in ("pending_count", "expected_digest") if k in take_kwargs and k in check_params},
+            )
+        hard_line = ca.hard_line_of(ca_pending) if hasattr(ca, "hard_line_of") else pending.hard_line
+        named = _names_request(ev.text, pending, allow_step_only=(pending_count == 1 and not hard_line))
         if not supports_extended:
-            if hasattr(ca, "check_event"):
-                ca.check_event(ev, ca_pending, allowlist=allowlist, bot_ids=frozenset(config.bot_ids), now=now)
             if pending.expires_at:
                 exp = dt.datetime.fromisoformat(pending.expires_at.replace("Z", "+00:00"))
                 if eff_now > exp:
@@ -1096,14 +1115,13 @@ def _handle_telegram_update_inner(
                 raise ca.Declined("request-changed", "action changed since request was asked")
             if _explicit_target_conflict(ev.text, pending):
                 raise ca.Declined("target-mismatch", "message names a different request")
-            direct_reply = bool(ev.reply_to and ev.reply_to == pending.request_id)
-            named = _names_request(ev.text, pending, allow_step_only=(pending_count == 1))
             if pending_count > 1 and not direct_reply and not named:
                 raise ca.Declined("ambiguous-pending", "multiple requests waiting; reply directly or name the request")
             if _is_bare_affirmative(ev.text) and not direct_reply:
                 raise ca.Declined("bare-without-reply", "bare ok/yes/sure requires a direct reply link")
-            if not direct_reply and not named:
-                raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
+        # Both modes: without a reply link, only real identification of this request counts.
+        if not direct_reply and not named:
+            raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
         record = ca.take_approval(ev, ca_pending, **take_kwargs)
     except ca.Declined as exc:
         # Log ONLY the refusal code — never the owner's words.

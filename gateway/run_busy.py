@@ -656,6 +656,18 @@ class GatewayBusySessionMixin:
                 words.setdefault(word, verb_args)
         return words
 
+    def _owner_intake_pending(self, source: Any) -> bool:
+        """True while owner intake is enabled and holds a pending request for this Telegram chat."""
+        if getattr(source, "platform", None) != Platform.TELEGRAM:
+            return False
+        from agent import owner_approval_intake as oai
+        cfg = getattr(self, "_owner_approval_config", None) or oai.load_intake_config()
+        if not cfg.enabled:
+            return False
+        store = getattr(self, "_owner_approval_pending_store", None) or oai.get_default_pending_store()
+        selection = store.select_for_chat("telegram", str(getattr(source, "chat_id", "") or ""))
+        return selection.pending is not None or selection.ambiguous
+
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.
 
@@ -683,6 +695,14 @@ class GatewayBusySessionMixin:
                 _match = self._plaintext_approval_words().get(_raw_text)
                 if _match is not None:
                     _verb, _normalized_args = _match
+                    if _verb == "approve" and await asyncio.to_thread(self._owner_intake_pending, event.source):
+                        # A signed owner request waits in this chat: unlinked words must not approve it.
+                        # The adapter busy path has not offered the message to intake yet, so do it here.
+                        _reply = await self._hm_owner_approval_reply(event, event.source)
+                        _adapter = self._delivery_adapter_for(event.source)
+                        if _reply and _adapter:
+                            await self._send_busy_reply(event, _adapter, _reply, plain_anchor=True)
+                        return _reply is not None
                     _approval_handler = (
                         self._handle_approve_command if _verb == "approve" else self._handle_deny_command
                     )

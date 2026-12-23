@@ -425,8 +425,8 @@ def test_pr_reference_table():
         ("yes, delete prod-db", "prod-db", "delete", "unrecoverable-delete", True),
         ("yes, delete delete-guard", "delete-guard", "delete", "unrecoverable-delete", True),
         ("yes, wa-health-mail", "wa-health-mail", "send-reply", "wa-health-send", False),
-        ("yes, draft wa-health-mail reply to Dr Smith", "wa-health-mail", "send-reply", "wa-health-send", False),
-        ("yes, send wa-health-mail reply to Dr Smith", "wa-health-mail", "send-reply", "wa-health-send", True),
+        ("yes, draft wa-health-mail reply", "wa-health-mail", "send-reply", "wa-health-send", False),
+        ("yes, send wa-health-mail reply", "wa-health-mail", "send-reply", "wa-health-send", True),
         ("yes, prod-db", "prod-db", "exec-approval", "unrecoverable-delete", False),
         ("yes, exec approval prod-db", "prod-db", "exec approval", "unrecoverable-delete", False),
         ("yes, exec approval prod-db", "prod-db", "EXEC_APPROVAL", "unrecoverable-delete", False),
@@ -480,6 +480,66 @@ def test_hard_line_requires_matching_operation_and_exact_target_via_handle_chat_
     else:
         assert out.status == "declined"
         assert out.code == "hard-line-needs-explicit-words"
+        assert out.record is None
+        assert env.sent == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("force_compat", [False, True], ids=["installed", "compat"])
+@pytest.mark.parametrize("hard_line", [None, "patient-data"], ids=["low", "hard"])
+@pytest.mark.parametrize(
+    "text,expect_accept",
+    [
+        ("yes send discharge-summary to Dr Jones", False),
+        ("yes send discharge-summary to Dr Smith and Dr Jones", False),
+        ("yes send discharge-summary to jones@example.invalid", False),
+        ("yes send discharge-summary to Dr Smith", True),
+        ("yes, send it to Dr Smith", "low-only"),   # a hard line also needs the exact target typed
+    ],
+)
+def test_named_recipient_must_be_the_asked_recipient(env, monkeypatch, force_compat, hard_line, text, expect_accept):
+    """Review 23 Dec 2026: "to Dr Jones" never approves "Send discharge-summary to Dr Smith?", even as a hard line."""
+    if expect_accept == "low-only":
+        expect_accept = hard_line is None
+    if force_compat:
+        ca = oai.load_channel_approval(AI_RULES_DIR)
+        real_take = ca.take_approval
+
+        def legacy_take(ev, pending, *, taken_by, allowlist, signer, store, sinks, key_id, bot_ids, now):
+            return real_take(ev, pending, taken_by=taken_by, allowlist=allowlist, signer=signer,
+                             store=store, sinks=sinks, key_id=key_id, bot_ids=bot_ids, now=now)
+
+        monkeypatch.setattr(ca, "take_approval", legacy_take)
+        monkeypatch.setattr(ca, "check_event", lambda *a, **k: "hard_line" if hard_line else "low", raising=False)
+        monkeypatch.setattr(oai, "load_channel_approval", lambda _p: ca)
+    if "jones" in text.lower():
+        # Hermes's own rules refuse another recipient even when the shared check is skipped.
+        req = SimpleNamespace(target="discharge-summary", step="send", question="Send discharge-summary to Dr Smith?")
+        assert oai._recipient_conflict(text, req)
+        assert not oai._is_plain_approval(text, req)
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="req-recipient",
+        channel="telegram",
+        chat_id=env.owner,
+        asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(),
+        target="discharge-summary",
+        step="send",
+        question="Send discharge-summary to Dr Smith?",
+        asked_by="hermes-local",
+        issue_id="JOSA-9999",
+        hard_line=hard_line,
+        ask_message_id="78",
+    ))
+    msg = _tg_msg(text, owner=env.owner, msg_id=121,
+                  date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()), reply_to_msg_id="78")
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is not None
+    if expect_accept:
+        assert out.status == "accepted"
+        assert out.record is not None and out.record["risk"] == ("hard_line" if hard_line else "low")
+    else:
+        assert out.status == "declined"
         assert out.record is None
         assert env.sent == []
 

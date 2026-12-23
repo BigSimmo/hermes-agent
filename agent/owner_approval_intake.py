@@ -550,6 +550,27 @@ def _has_doubt(text: str, target: str) -> bool:
     return "?" in rest or bool(_QUOTED_RE.search(rest) or _DOUBT_RE.search(rest))
 
 
+# A named recipient: a titled name ("Dr Smith") or an email address. One named in the reply must be one the request named.
+_TITLES = {"dr": "dr", "doctor": "dr", "prof": "prof", "professor": "prof", "mr": "mr", "mrs": "mrs", "ms": "ms",
+           "mx": "mx", "miss": "miss"}
+_RECIPIENT_RE = re.compile(r"\b(doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*)", re.IGNORECASE)
+_TO_RECIPIENT_RE = re.compile(r"\bto\s+((doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*))")
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def _recipients(text: str) -> set[str]:
+    t = _clean_ref_text(text).lower()
+    out = {f"{_TITLES[m.group(1)]} {m.group(2)}" for m in _RECIPIENT_RE.finditer(t)}
+    return out | {m.group(0).rstrip(".") for m in _EMAIL_RE.finditer(t)}
+
+
+def _recipient_conflict(text: Any, req: PendingOwnerRequest) -> bool:
+    """True when the reply names a recipient the request did not ask about ("to Dr Jones" for "to Dr Smith?")."""
+    if not isinstance(text, str):
+        return False
+    return bool(_recipients(text) - _recipients(f"{req.question or ''} {req.target or ''}"))
+
+
 def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: bool = False) -> bool:
     """Affirmation, operation and exact target, with nothing else of substance (every step)."""
     rest = _NO_ASK_AGAIN_RE.sub(" ", text or "").lower()
@@ -567,8 +588,13 @@ def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: b
     if len(asked) >= 2:
         rest = re.sub(r"(?<![\w-])" + r"\s+".join(asked) + r"(?![\w-])", " ", rest)
     step = re.findall(r"[a-z0-9]+", (req.step or "").lower())
-    if "send" in step:  # "... to Dr Smith" at the very end of a send approval
-        rest = re.sub(r"\bto\s+(?:dr|prof|mr|mrs|ms)\.?\s+[a-z]+\s*[.!]?\s*$", " ", rest)
+    # "... to Dr Smith": dropped only when it is the recipient the request asked about (never "to Dr Jones").
+    if _recipient_conflict(text, req):
+        return False
+    allowed = _recipients(f"{req.question or ''} {target}")
+    rest = _TO_RECIPIENT_RE.sub(
+        lambda m: " " if f"{_TITLES[m.group(2)]} {m.group(3)}" in allowed else m.group(0), rest
+    )
     words = [w.strip(",.!:;") for w in rest.split()]
     return all(not w or w in _STRICT_FILLER or w in step for w in words)
 
@@ -1225,6 +1251,9 @@ def _handle_telegram_update_inner(
                 raise ca.Declined("ambiguous-pending", "multiple requests waiting; reply directly or name the request")
             if _is_bare_affirmative(ev.text) and not direct_reply:
                 raise ca.Declined("bare-without-reply", "bare ok/yes/sure requires a direct reply link")
+        # Both modes: a reply naming another recipient names a different request.
+        if _recipient_conflict(ev.text, pending):
+            raise ca.Declined("target-mismatch", "message names a different recipient")
         # Both modes: hard lines require the exact non-generic target AND matching requested operation;
         # unlinked replies require real identification.
         if hard_line and (not named or not _names_operation(ev.text, pending)):

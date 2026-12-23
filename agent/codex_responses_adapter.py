@@ -944,7 +944,9 @@ def _preflight_message(item: dict[str, Any], idx: int, ctx: _PreflightCtx) -> di
 def _preflight_role_message(item: dict[str, Any], idx: int, ctx: _PreflightCtx) -> dict[str, Any]:
     """``user``/``assistant`` role message, typed or untyped; string content or Responses parts."""
     role = item.get("role")
-    if role not in {"user", "assistant"}:
+    # A leading developer message carries the hoisted system prompt (transports/codex.py
+    # ``_hoist_reusable_instructions``); a developer message anywhere else is still refused.
+    if role not in {"user", "assistant"} and not (role == "developer" and idx == 0):
         raise ValueError(
             f"Codex Responses input[{idx}] has unsupported item shape (type={item.get('type')!r}, role={role!r})."
         )
@@ -1056,7 +1058,13 @@ def _preflight_codex_api_kwargs(
 ) -> dict[str, Any]:
     if not isinstance(api_kwargs, dict):
         raise ValueError("Codex Responses request must be a dict.")
-    if missing := sorted(key for key in ("model", "instructions", "input") if key not in api_kwargs):
+    raw_input = api_kwargs.get("input")
+    hoisted = (
+        "instructions" not in api_kwargs and isinstance(raw_input, list) and bool(raw_input)
+        and isinstance(raw_input[0], dict) and raw_input[0].get("role") == "developer"
+    )
+    required = ("model", "input") if hoisted else ("model", "instructions", "input")
+    if missing := sorted(key for key in required if key not in api_kwargs):
         raise ValueError(f"Codex Responses request missing required field(s): {', '.join(missing)}.")
     model = api_kwargs.get("model")
     if not _nonblank(model):
@@ -1070,6 +1078,8 @@ def _preflight_codex_api_kwargs(
     normalized: dict[str, Any] = {
         "model": model.strip(), "instructions": instructions, "input": input_items, "store": False,
     }
+    if hoisted:  # the system prompt already leads ``input``; a default identity here would bill uncached
+        del normalized["instructions"]
     tools = api_kwargs.get("tools")
     if tools is not None:
         if not isinstance(tools, list):

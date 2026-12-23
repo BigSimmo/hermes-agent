@@ -381,8 +381,9 @@ def _attribution_headers() -> dict[str, str]:
 
 
 def _client_timeout(timeout):
-    """httpx.Timeout with the caller's read timeout (default 900s) and a 10s connect."""
-    from httpx import Timeout
+    """httpx2.Timeout (anthropic 1.x's HTTP layer) with the caller's read timeout (default 900s) and a
+    10s connect."""
+    from httpx2 import Timeout
     read = timeout if (isinstance(timeout, (int, float)) and timeout > 0) else 900.0
     return Timeout(timeout=float(read), connect=10.0)
 
@@ -407,7 +408,7 @@ def _build_anthropic_client_with_bearer_hook(
 ):
     """Anthropic-on-Foundry Entra ID variant of :func:`build_anthropic_client`. The SDK stores
     ``api_key``/``auth_token`` as static strings, so per-request bearer refresh (Microsoft's
-    documented Foundry pattern) uses a custom ``httpx.Client`` whose request hook mints a fresh JWT
+    documented Foundry pattern) uses a custom ``httpx2.Client`` whose request hook mints a fresh JWT
     and rewrites ``Authorization``; the SDK skips its own auth when ``http_client`` is given. The
     placeholder ``auth_token`` is still required at construction and makes any leak diagnosable."""
     sdk = _require_sdk("Azure Foundry Anthropic-style endpoints with Entra ID auth", verb="Install with")
@@ -749,12 +750,31 @@ def build_anthropic_kwargs(
 _RESPONSES_ONLY_KWARGS = frozenset({"instructions", "input", "store", "parallel_tool_calls"})
 
 
+_SAMPLING_PARAMS = ("temperature", "top_p", "top_k")
+
+
+def _move_sampling_params_to_extra_body(api_kwargs: dict[str, Any]) -> None:
+    """anthropic 1.x dropped ``temperature``/``top_p``/``top_k`` from the Messages method signatures
+    (passing one is a TypeError), while API version 2023-06-01 still accepts them on the models
+    that allow them (Claude 4.6 and older, manual-thinking ``temperature: 1``, compatible endpoints).
+    ``extra_body`` puts them in the request JSON unchanged. A key already in ``extra_body`` wins."""
+    moved = {key: api_kwargs.pop(key) for key in _SAMPLING_PARAMS if key in api_kwargs}
+    moved = {key: value for key, value in moved.items() if value is not None}
+    if moved:
+        extra_body = api_kwargs.get("extra_body")
+        extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
+        api_kwargs["extra_body"] = {**moved, **extra_body}
+
+
 def sanitize_anthropic_kwargs(api_kwargs: Any, *, log_prefix: str = "") -> Any:
-    """Drop Responses-API-only keys before an Anthropic Messages SDK call. Boundary guard for
+    """Drop Responses-API-only keys before an Anthropic Messages SDK call, and move sampling params
+    into ``extra_body`` for anthropic 1.x (see ``_move_sampling_params_to_extra_body``). Boundary guard for
     api_mode-flip races (a concurrent auxiliary call mutating a shared agent between kwargs build
     and dispatch): a Responses-shaped payload reaching ``messages.stream()`` dies with a
     non-retryable TypeError that takes the whole turn and fallback chain with it. Mutates and
     returns ``api_kwargs``; logs a WARNING so the race stays visible."""
+    if isinstance(api_kwargs, dict):
+        _move_sampling_params_to_extra_body(api_kwargs)
     leaked = _RESPONSES_ONLY_KWARGS.intersection(api_kwargs) if isinstance(api_kwargs, dict) else ()
     if leaked:
         for key in leaked:

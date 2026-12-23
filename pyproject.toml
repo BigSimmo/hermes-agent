@@ -232,7 +232,7 @@ uvloop = [
 ]
 # Native Anthropic provider — only needed when provider=anthropic (not via
 # OpenRouter or other aggregators).
-anthropic = ["anthropic==0.125.0"] # CVE-2026-34450, CVE-2026-34452
+anthropic = ["anthropic==1.9.0", "httpx2==2.15.1"] # CVE-2026-34450, CVE-2026-34452 fixed since 0.125.0; 1.x sends API version 2023-06-01; httpx2 is its HTTP layer, imported directly by the Foundry bearer hook
 # Web search backends — each only loaded when the user picks it as their
 # search provider (configured via `hermes tools` or config.yaml).
 exa = ["exa-py==2.26.0"]
@@ -578,7 +578,7 @@ dev = [
 # reviewed version as the optional runtime extra above.
 test = [
   "distlib==0.4.4; sys_platform == 'win32'",
-  "anthropic==0.125.0",
+  "anthropic==1.9.0",
 ]
 
 [build-system]

@@ -175,11 +175,18 @@ def _unknown_keys(sent: Any, known: Any, path: str = "$") -> list[str]:
 def validate_request(body: dict[str, Any], *, beta: bool) -> list[str]:
     """Schema problems of one request body per the SDK's request TypedDicts ([] = conformant)."""
     adapter = _BETA_ADAPTER if beta else _GA_ADAPTER
+    # anthropic 1.x dropped temperature/top_p/top_k from its request TypedDicts, but API version
+    # 2023-06-01 (which 1.x sends) still accepts them on the models that allow them; Hermes sends
+    # them through ``extra_body``. Check their type here instead of flagging them as unknown keys.
+    sampling = [f"$.{key}: must be a number" for key in ("temperature", "top_p", "top_k")
+                if key in body and (isinstance(body[key], bool) or not isinstance(body[key], (int, float)))]
+    body = {k: v for k, v in body.items() if k not in ("temperature", "top_p", "top_k")}
     try:
         known = _materialise(adapter.validate_python(body))
         problems = [f"unknown key {p}" for p in _unknown_keys(body, known)]
     except ValidationError as exc:
         problems = [_loc(e, "$") for e in exc.errors()]
+    problems = sampling + problems
     for path, block in _content_blocks(body):
         problems += [p for p in _block_problems(block, _BETA_BLOCKS if beta else _GA_BLOCKS, path)
                      if p not in problems]

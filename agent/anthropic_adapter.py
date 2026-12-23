@@ -222,7 +222,7 @@ def _forbids_sampling_params(model: str) -> bool:
 
 
 def _supports_fast_mode(model: str) -> bool:
-    """True for models accepting ``speed: "fast"`` (Opus 4.8 / Opus 5 / Opus 5.5, Claude API only).
+    """True for models accepting ``speed: "fast"`` (Opus 5 / Opus 5.5, Claude API only).
     The list lives in ``agent.model_metadata`` so the wire gate and the ``/fast`` toggle agree."""
     from agent.model_metadata import is_anthropic_fast_mode_model
 
@@ -651,6 +651,25 @@ def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max
 # OpenAI tool_choice -> Anthropic; any other string is a forced tool name.
 _TOOL_CHOICE_MAP = {None: {"type": "auto"}, "auto": {"type": "auto"}, "required": {"type": "any"}}
 
+# First version of each Claude family that answers a forced ``tool_choice`` (``{"type": "any"}`` or
+# ``{"type": "tool", ...}``) with HTTP 400 "tool_choice: type "tool" and "any" are not supported for
+# this model." (Messages, Batches and count_tokens alike): Fable/Mythos 5.1, Opus 5.5, Sonnet 5.5.
+# Later versions of these families inherit it. Haiku (5.5 included) still accepts forced use.
+_FORCED_TOOL_CHOICE_REJECTED_FROM = {"fable": (5, 1), "mythos": (5, 1), "opus": (5, 5), "sonnet": (5, 5)}
+
+
+def _rejects_forced_tool_choice(model: str) -> bool:
+    """True when ``model`` 400s on a forced ``tool_choice`` (``any`` or a named tool). Version-gated
+    so date-stamped, dotted and vendor-prefixed ids resolve; ids the parser can't read keep forcing."""
+    from agent.anthropic_thinking_policy import claude_family_version
+
+    parsed = claude_family_version(model)
+    if parsed is None:
+        return False
+    family, version = parsed
+    threshold = _FORCED_TOOL_CHOICE_REJECTED_FROM.get(family)
+    return threshold is not None and version >= threshold
+
 
 def build_anthropic_kwargs(
     model: str, messages: list[dict], tools: Optional[list[dict]], max_tokens: Optional[int],
@@ -692,6 +711,11 @@ def build_anthropic_kwargs(
             kwargs["tool_choice"] = _TOOL_CHOICE_MAP.get(tool_choice) or {
                 "type": "tool", "name": to_wire(tool_choice) if to_wire else tool_choice
             }
+            # Newer Claude families reject forced tool use outright; ``auto`` keeps the turn alive
+            # (the tools stay offered) instead of a hard 400 that kills the turn and fallback chain.
+            if kwargs["tool_choice"]["type"] in ("any", "tool") and _rejects_forced_tool_choice(model):
+                logger.debug("tool_choice %r downgraded to auto: %s rejects forced tool use", tool_choice, model)
+                kwargs["tool_choice"] = {"type": "auto"}
     # Map reasoning_config to Anthropic's thinking parameter. Claude 4.6+ models use adaptive thinking +
     # output_config.effort. Older models use manual thinking with budget_tokens. MiniMax Anthropic-compat
     # endpoints support thinking (manual mode only, not adaptive). Haiku through 4.5 gets no thinking

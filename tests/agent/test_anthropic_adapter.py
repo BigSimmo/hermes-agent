@@ -1306,6 +1306,26 @@ class TestToolChoice:
         )
         assert kwargs["tool_choice"] == {"type": "tool", "name": "search"}
 
+    def test_forced_tool_choice_downgraded_on_models_that_reject_it(self):
+        # Fable/Mythos 5.1+, Opus 5.5+ and Sonnet 5.5+ 400 on tool_choice any/tool.
+        for model in ("claude-opus-5-6", "claude-opus-5.5", "anthropic/claude-sonnet-5-6", "claude-sonnet-5-5",
+                      "claude-fable-5-2", "claude-fable-5.1", "claude-mythos-5-2", "claude-opus-6"):
+            for choice in ("required", "search"):
+                kwargs = build_anthropic_kwargs(
+                    model=model, messages=[{"role": "user", "content": "Hi"}], tools=self._DUMMY_TOOL,
+                    max_tokens=4096, reasoning_config=None, tool_choice=choice,
+                )
+                assert kwargs["tool_choice"] == {"type": "auto"}, (model, choice)
+                assert kwargs["tools"], (model, choice)
+
+    def test_forced_tool_choice_kept_where_accepted(self):
+        for model in ("claude-opus-5", "claude-sonnet-5", "claude-fable-5", "claude-haiku-5-5", "claude-opus-4-8"):
+            kwargs = build_anthropic_kwargs(
+                model=model, messages=[{"role": "user", "content": "Hi"}], tools=self._DUMMY_TOOL,
+                max_tokens=4096, reasoning_config=None, tool_choice="required",
+            )
+            assert kwargs["tool_choice"] == {"type": "any"}, model
+
 
 # ---------------------------------------------------------------------------
 # max_tokens resolver — openclaw/openclaw#66664 port

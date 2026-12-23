@@ -219,6 +219,15 @@ _TELEGRAM_IMAGE_MIME_TO_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image
 _TELEGRAM_IMAGE_EXT_TO_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
 
 
+# Bot API 9.4 button colours. The gateway's action styles (``primary`` / ``danger`` / ``""``) map onto Telegram's
+# ``primary`` (blue) / ``danger`` (red); anything else keeps the app's default look. Older Telegram apps ignore it.
+_TELEGRAM_BUTTON_STYLES = frozenset({"primary", "danger", "success"})
+
+
+def _button_style(style: Optional[str]) -> Optional[str]:
+    return style if style in _TELEGRAM_BUTTON_STYLES else None
+
+
 def _coerce_duration_seconds(value: Any) -> Optional[int]:
     """Round a raw length to whole positive seconds, or None if unusable."""
     try:
@@ -4302,8 +4311,8 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
             if not hasattr(self, "_approval_counter"):
                 self._approval_counter = itertools.count(1)
             approval_id = next(self._approval_counter)
-            buttons = [InlineKeyboardButton(label, callback_data=f"ea:{choice}:{approval_id}")
-                       for label, choice, _ in prompt.actions]
+            buttons = [InlineKeyboardButton(label, callback_data=f"ea:{choice}:{approval_id}", style=_button_style(style))
+                       for label, choice, style in prompt.actions]
             def on_sent(_msg):
                 self._approval_state[approval_id] = prompt.session_key
                 if prompt.request_id:
@@ -4320,7 +4329,9 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         def build():
             keyboard = InlineKeyboardMarkup([
                 [
-                    InlineKeyboardButton(t("platform.telegram.slash_confirm.approve_once"), callback_data=f"sc:once:{confirm_id}"),
+                    InlineKeyboardButton(
+                        t("platform.telegram.slash_confirm.approve_once"), callback_data=f"sc:once:{confirm_id}",
+                        style=_button_style("primary")),
                     InlineKeyboardButton(t("platform.telegram.slash_confirm.always_approve"), callback_data=f"sc:always:{confirm_id}")],
                 [InlineKeyboardButton(t("platform.telegram.slash_confirm.cancel"), callback_data=f"sc:cancel:{confirm_id}")],
            ])

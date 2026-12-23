@@ -506,6 +506,11 @@ def _system_prompt_for_hooks(api_kwargs: Any, request_messages: Any) -> Any:
         first = request_messages[0]
         if isinstance(first, dict) and first.get("role") == "system":
             system_prompt = first.get("content")
+        elif isinstance(first, dict) and first.get("role") == "developer" and isinstance(first.get("content"), list):
+            # Responses request whose system prompt was moved into a leading developer message.
+            system_prompt = "".join(
+                part.get("text", "") for part in first["content"] if isinstance(part, dict)
+            ) or None
     return system_prompt
 
 

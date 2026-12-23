@@ -425,6 +425,36 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
         kwargs["include"] = [item for item in include if "logprob" not in str(item).lower()]
 
 
+_GPT_MAJOR_MINOR_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?![\d.])")
+
+
+def _bills_top_level_instructions_uncached(model: Any, base_url: Any) -> bool:
+    """GPT-6.2 and later on the canonical OpenAI API origin. There the Responses API renders top-level
+    ``instructions`` after ``input`` and bills them at the uncached rate on every request, even on a
+    cache hit (OpenAI prompt caching guide, checked 2026-12-23). The ChatGPT Codex backend and relays
+    are not judged: their contract is not documented, so they keep ``instructions`` as before."""
+    if not _is_openai_api_origin(base_url):
+        return False
+    match = _GPT_MAJOR_MINOR_RE.match(str(model or "").strip().lower().rsplit("/", 1)[-1])
+    return bool(match) and (int(match.group(1)), int(match.group(2) or 0)) >= (6, 2)
+
+
+def _hoist_reusable_instructions(kwargs: dict[str, Any], model: Any, base_url: Any) -> None:
+    """Send the system prompt as the first ``developer`` input message where top-level ``instructions``
+    would be billed uncached every turn (see :func:`_bills_top_level_instructions_uncached`). OpenAI's
+    guide puts reusable instructions there so they lead the cacheable prefix. In place; idempotent."""
+    if not _bills_top_level_instructions_uncached(model, base_url):
+        return
+    instructions, items = kwargs.get("instructions"), kwargs.get("input")
+    if not isinstance(instructions, str) or not instructions.strip() or not isinstance(items, list):
+        return
+    if items and isinstance(items[0], dict) and items[0].get("role") == "developer":
+        return
+    developer = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]}
+    kwargs["input"] = [developer, *items]
+    del kwargs["instructions"]
+
+
 def _content_cache_key(instructions: str, tools: Optional[list[dict[str, Any]]], scope_id: str = "") -> Optional[str]:
     """``pck_<sha256[:24]>`` of (scope_id, instructions, name-sorted tools), or None if nothing static.
 
@@ -842,6 +872,8 @@ class ResponsesApiTransport(ProviderTransport):
                 )
 
         _sanitize_astra_request_kwargs(kwargs, model, params.get("base_url"))
+        # After request_overrides, so the system prompt that actually goes out is the one moved.
+        _hoist_reusable_instructions(kwargs, kwargs.get("model"), params.get("base_url"))
 
         _bound_prompt_cache_key_field(kwargs)
 

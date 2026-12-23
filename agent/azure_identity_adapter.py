@@ -313,14 +313,15 @@ def _strip_auth_headers(request: Any) -> None:
 def build_bearer_http_client(
     token_provider: Callable[[], str], *, sends_as_api_key: Callable[[str], bool] | None = None, **httpx_kwargs: Any
 ) -> Any:
-    """``httpx.Client`` minting a fresh Entra bearer JWT per outbound request. The Anthropic SDK computes
+    """``httpx2.Client`` (the HTTP layer of anthropic 1.x, which rejects a plain ``httpx.Client``)
+    minting a fresh Entra bearer JWT per outbound request. The Anthropic SDK computes
     ``Authorization`` once at construction, so per-request refresh needs a ``request`` hook: mint (cheap —
     azure-identity caches), strip pre-set auth headers, set ``Authorization: Bearer``. ``httpx_kwargs`` are
     forwarded verbatim (``timeout``, ``transport``...). ``sends_as_api_key(token)`` True puts the minted
     token in ``x-api-key`` instead (a ``key_cmd`` printing a native Anthropic Console key)."""
     if not is_token_provider(token_provider):
         raise ValueError("build_bearer_http_client requires a zero-arg callable token provider")
-    import httpx
+    import httpx2 as httpx
 
     def _inject_auth(request: httpx.Request) -> None:
         try:

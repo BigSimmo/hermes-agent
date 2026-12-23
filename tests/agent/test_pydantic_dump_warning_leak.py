@@ -53,8 +53,9 @@ def _accumulated_stop_event():
         delta={"type": "text_delta", "text": "hello"},
     )
     snapshot = None
+    json_bufs: dict[int, bytes] = {}  # per-stream partial-JSON buffers (anthropic 1.x signature)
     for event in (start, cb_start, cb_delta):
-        snapshot = accumulate_event(event=event, current_snapshot=snapshot)
+        snapshot = accumulate_event(event=event, current_snapshot=snapshot, json_bufs=json_bufs)
     return build(ParsedMessageStopEvent, type="message_stop", message=snapshot), snapshot
 
 

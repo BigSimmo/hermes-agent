@@ -4,7 +4,7 @@ Byte-identical copies (do not edit; refresh by re-vendoring a newer ai-rules `ma
 
 | File | Source | sha256 |
 | --- | --- | --- |
-| `patient_filter.py` | `BigSimmo/ai-rules` @ `6dc4092c04e2c3c8aec73655b76fed8ec9ea394d` (`main`, includes slow-regex fixes PR 666 and PR 678) | `3a0eece8a45b9b5821a97fd98324ccdaac7b1e2ba798981a7942f1f2627d3b72` |
-| `sensitive-patterns.json` | same commit | `31f6458dc04bc45da55423ab412369f030a77b85d386749b37b94364c8f6ab27` |
+| `patient_filter.py` | `BigSimmo/ai-rules` @ `f33002d382a1fd3abdd6cb6c3673e0452ee2a896` (`main`, 23 Dec 2026) | `87fd315bcd97d87cda738279f92f35ac60afe375c9d45bb13b05235bc83a471d` |
+| `sensitive-patterns.json` | same commit | `db7ba99793bfde18262912d8cc696caca51942668217fa1961c85de26f44f2d5` |
 
 Used only by `agent/outbound_guard.py`. The Python twin is canonical-equivalent to `patient-filter.mjs`.

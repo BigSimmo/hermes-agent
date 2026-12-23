@@ -8,10 +8,10 @@ what the Hermes process itself does to make that provable:
   marker is set. Generates a per-process nonce, exports it as ``HERMES_GUARD_INTERACTIVE_ASK`` (inherited by hook
   subprocesses) and records ``{pid, nonce, expires_at}`` in ``<HERMES_HOME>/run/interactive-session.json``. The guard
   accepts it only when ``pid`` is the process that spawned the hook and the nonce matches.
-* ``attest_gateway_process`` -- retired. Approvals over Telegram or SMS are no longer supported (josh, 12 and
-  19 Dec 2026): the gateway is never attested, so the guard denies any ask from a messaging origin, and a leftover
-  ``approvals.remote_ask`` block in ``config.yaml`` is ignored with a one-line warning. A stale
-  ``<HERMES_HOME>/run/ask-allowlist.json`` is removed at gateway start.
+* ``attest_gateway_process`` -- retired for tool-hook remote asks (leftover ``approvals.remote_ask`` in
+  ``config.yaml`` is ignored with a one-line warning and stale ``<HERMES_HOME>/run/ask-allowlist.json`` is removed at
+  gateway start). Verified Telegram owner approvals instead go through ``agent/owner_approval_intake.py`` and
+  ``ai-rules`` ``channel_approval.py`` (numeric ID allowlist, JOSA-993, 19 Dec 2026).
 
 The attestation file is guard state: the guard refuses agent writes to it (file tools and shell).
 """
@@ -214,13 +214,14 @@ def attest_interactive_cli(*, env: Optional[dict] = None, directory: Optional[Pa
 
 
 def attest_gateway_process(*, config_path: Optional[Path] = None, directory: Optional[Path] = None) -> bool:
-    """Gateway processes are never attested: approvals come only from the local terminal or the gateway chat gate, never
-    from Telegram or SMS. Warns once if a leftover ``approvals.remote_ask`` config is present (it is ignored) and removes
-    a stale allowlist so the guard keeps denying. Always returns False. Never raises."""
+    """Gateway processes are never attested for tool-hook remote asks: verified Telegram owner approvals use
+    ``agent/owner_approval_intake.py`` + ``channel_approval.py`` (JOSA-993, 19 Dec 2026), not ``approvals.remote_ask``.
+    Warns once if a leftover ``approvals.remote_ask`` config is present (it is ignored) and removes a stale allowlist
+    so the guard keeps denying hook-level asks. Always returns False. Never raises."""
     try:
         if remote_ask_configured(config_path):
             logger.warning("approvals.remote_ask is no longer supported and is ignored; remove it from config.yaml "
-                           "(approvals over Telegram or SMS were removed)")
+                           "(use approvals.owner_intake / channel_approval.py for verified Telegram owner approvals)")
         remove_ask_allowlist(directory)
     except Exception:
         logger.debug("gateway attestation cleanup skipped", exc_info=True)

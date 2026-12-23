@@ -283,6 +283,20 @@ def test_bedrock_claude_cached_session_estimates_cost_not_unknown():
     assert result.amount_usd is not None
 
 
+@pytest.mark.parametrize("model,rates", [
+    ("claude-opus-5-6", ("4.00", "20.00", "0.20", "5.00")),
+    ("anthropic/claude-opus-5.6", ("4.00", "20.00", "0.20", "5.00")),
+    ("claude-sonnet-5-6", ("2.00", "10.00", "0.10", "2.50")),
+    ("anthropic/claude-sonnet-5.6", ("2.00", "10.00", "0.10", "2.50")),
+])
+def test_claude_56_models_price_from_the_official_snapshot(model, rates):
+    """Opus 5.6 / Sonnet 5.6 keep the 5.5 rates; without a row they fell through to ``unknown``."""
+    entry = get_pricing_entry(model, provider="anthropic")
+    assert entry is not None and entry.source == "official_docs_snapshot"
+    got = tuple(getattr(entry, f"{f}_cost_per_million") for f in ("input", "output", "cache_read", "cache_write"))
+    assert got == tuple(Decimal(r) for r in rates)
+
+
 @pytest.mark.parametrize("bare", ["claude-opus-5", "claude-opus-5-5"])
 @pytest.mark.parametrize("scope", ["", "us.", "global."])
 def test_bedrock_claude_opus_5_prices_like_direct_anthropic(bare, scope):

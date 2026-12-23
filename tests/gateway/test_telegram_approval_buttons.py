@@ -79,6 +79,24 @@ class TestTelegramExecApproval:
         assert kwargs["reply_markup"] is not None  # InlineKeyboardMarkup
 
     @pytest.mark.asyncio
+    async def test_buttons_carry_telegram_colours(self, monkeypatch):
+        """Approve once is blue and Deny is red (Bot API 9.4 ``style``); the other choices keep the default look."""
+        adapter = _make_adapter()
+        adapter._bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=7))
+        styles = {}
+        monkeypatch.setattr(
+            "plugins.platforms.telegram.adapter.InlineKeyboardButton",
+            lambda text, callback_data, style=None: styles.setdefault(callback_data.split(":")[1], style) or text,
+        )
+        monkeypatch.setattr("plugins.platforms.telegram.adapter.InlineKeyboardMarkup", lambda rows: rows)
+
+        await adapter.send_exec_approval(chat_id="12345", command="curl example.test", session_key="s")
+
+        assert styles["once"] == "primary"
+        assert styles["deny"] == "danger"
+        assert all(v is None for k, v in styles.items() if k not in ("once", "deny"))
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("smart_denied", [False, True])
     async def test_oversized_escaped_approval_text_keeps_inline_keyboard(self, smart_denied):
         """The rendered HTML card (escaped command + reason + framing) must fit Telegram's
@@ -133,7 +151,7 @@ class TestTelegramExecApproval:
         buttons = []
         monkeypatch.setattr(
             "plugins.platforms.telegram.adapter.InlineKeyboardButton",
-            lambda text, callback_data: buttons.append(text) or text,
+            lambda text, callback_data, **_: buttons.append(text) or text,
         )
         monkeypatch.setattr(
             "plugins.platforms.telegram.adapter.InlineKeyboardMarkup", lambda rows: rows
@@ -156,7 +174,7 @@ class TestTelegramExecApproval:
         captured_rows = []
         monkeypatch.setattr(
             "plugins.platforms.telegram.adapter.InlineKeyboardButton",
-            lambda text, callback_data: text,
+            lambda text, callback_data, **_: text,
         )
         monkeypatch.setattr(
             "plugins.platforms.telegram.adapter.InlineKeyboardMarkup",

@@ -514,6 +514,16 @@ def _pr_refs(text: str) -> tuple[list[tuple[Optional[str], Optional[str], int]],
     return refs, rest, ambiguous
 
 
+def _says_every_pr(text: str, target: str) -> bool:
+    """The reply names every PR in the target. With #12 in two repositories a bare "#12" names neither."""
+    known, covered = set(_pr_refs(target)[0]), set()
+    for owner, repo, num in _pr_refs(text)[0]:
+        hits = [k for k in known if k[2] == num and repo in (None, k[1]) and owner in (None, k[0])]
+        if len(hits) == 1:
+            covered.update(hits)
+    return bool(known) and covered == known
+
+
 def _explicit_target_conflict(text: Any, req: PendingOwnerRequest) -> bool:
     if not isinstance(text, str):
         return False
@@ -611,13 +621,11 @@ def _has_doubt(text: str, target: str) -> bool:
     return "?" in rest or bool(_QUOTED_RE.search(rest) or _DOUBT_RE.search(rest))
 
 
-# A named recipient: a titled name ("Dr Smith") or an email address. One named in the reply must be one the request named.
+# A named person: a titled name ("Dr Smith") or an email address.
 _TITLES = {"dr": "dr", "doctor": "dr", "prof": "prof", "professor": "prof", "mr": "mr", "mrs": "mrs", "ms": "ms",
            "mx": "mx", "miss": "miss"}
 _RECIPIENT_RE = re.compile(r"\b(doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*)", re.IGNORECASE)
-_TO_RECIPIENT_RE = re.compile(r"\bto\s+((doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*))")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_TO_EMAIL_RE = re.compile(r"\bto\s+<?(" + _EMAIL_RE.pattern + ")")
 
 
 def _recipients(text: str) -> set[str]:
@@ -626,56 +634,31 @@ def _recipients(text: str) -> set[str]:
     return out | {m.group(0).rstrip(".") for m in _EMAIL_RE.finditer(t)}
 
 
-_ASK_FILLER = frozenset("please can could may should shall i we the a an this that my your".split())
-
-
-def _to_recipients(text: str) -> set[str]:
-    t = _clean_ref_text(text).lower()
-    return ({f"{_TITLES[m.group(2)]} {m.group(3)}" for m in _TO_RECIPIENT_RE.finditer(t)}
-            | {m.group(1).rstrip(".") for m in _TO_EMAIL_RE.finditer(t)})
-
-
-def _asked_recipients(req: PendingOwnerRequest) -> set[str]:
-    """The one person a reply may name, or nobody. Only an ask that says just "<step> <target> to <person>" is
-    clear enough: a sender, a subject or a second person makes it unclear, and then no name counts."""
-    target, question = (req.target or "").strip(), req.question or ""
-    if _to_recipients(target):   # the target itself says who: "letter to Dr Smith"
-        everyone = _recipients(f"{question} {target}")
-        return everyone if len(everyone) == 1 else set()
-    rest = _clean_ref_text(_exact_target_re(target).sub(" ", question) if target else question).lower().strip(" ?.!")
-    before, to, who = rest.rpartition(" to ")
-    named = _recipients(who)
-    plain = _ASK_FILLER | set(re.findall(r"[a-z0-9]+", (req.step or "").lower()))
-    if not to or len(named) != 1 or not set(re.findall(r"\w+", before)) <= plain:
-        return set()
-    alone = _EMAIL_RE.fullmatch(who.strip(" <>")) or _RECIPIENT_RE.fullmatch(who.strip())
-    return named if alone else set()
-
-
-def _names_someone(text: Any, req: PendingOwnerRequest) -> set[str]:
-    """People the reply names outside the exact target ("Dr Jones letter")."""
-    target = (req.target or "").strip()
-    if not isinstance(text, str):
-        return set()
-    return _recipients(_exact_target_re(target).sub(" ", text) if target and not _to_recipients(target) else text)
-
-
 def _recipient_conflict(text: Any, req: PendingOwnerRequest) -> bool:
-    """True when the reply names anyone but the one person the request goes to ("to Dr Jones" for "to Dr Smith?")."""
-    if _is_command(req):   # every word is already held to the command's own
-        return bool(_recipients(text if isinstance(text, str) else "") - _recipients(f"{req.question or ''} {req.target or ''}"))
-    return bool(_names_someone(text, req) - _asked_recipients(req))
+    """True when the reply names a person anywhere but inside the exact target ("Dr Jones letter").
+
+    Even the name in the question doesn't count: the asker wrote it, and it may be a sender or a subject rather
+    than who it goes to. The owner is asked again. A command is already held to its own words."""
+    if not isinstance(text, str):
+        return False
+    if _is_command(req):
+        return bool(_recipients(text) - _recipients(f"{req.question or ''} {req.target or ''}"))
+    target = (req.target or "").strip()
+    rest = _exact_target_re(target).sub(" ", text) if target else text
+    # "send letter to Dr Jones" when the target is "Dr Jones": he says where it goes, not what it is about.
+    if _recipients(target) and re.search(r"\b(?:to|for|with|cc)\b", rest, re.IGNORECASE):
+        return True
+    return bool(_recipients(rest))
 
 
 def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: bool = False) -> bool:
     """Affirmation, operation and exact target, with nothing else of substance (every step)."""
     rest = _NO_ASK_AGAIN_RE.sub(" ", text or "").lower()
     target = (req.target or "").strip()
-    known = {n for _, _, n in _pr_refs(target)[0]}
     named = bool(target) and bool(_exact_target_re(target).search(rest))
     if named:
         rest = _exact_target_re(target).sub(" ", rest)
-    if known and known <= {n for _, _, n in _pr_refs(rest)[0]}:
+    if _says_every_pr(rest, target):
         named, rest = True, re.sub(r"<\s*>|\(\s*\)", " ", _pr_refs(rest)[1])
     if require_target and not named:
         return False
@@ -684,13 +667,8 @@ def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: b
     if len(asked) >= 2:
         rest = re.sub(r"(?<![\w-])" + r"\s+".join(asked) + r"(?![\w-])", " ", rest)
     step = re.findall(r"[a-z0-9]+", (req.step or "").lower())
-    # "... to Dr Smith": dropped only when it is the recipient the request asked about (never "to Dr Jones").
     if _recipient_conflict(text, req):
         return False
-    allowed = _asked_recipients(req)
-    rest = _TO_RECIPIENT_RE.sub(
-        lambda m: " " if f"{_TITLES[m.group(2)]} {m.group(3)}" in allowed else m.group(0), rest
-    )
     words = [w.strip(",.!:;") for w in rest.split()]
     return all(not w or w in _STRICT_FILLER or w in step or w == (req.step or "").lower() for w in words)
 
@@ -777,8 +755,7 @@ def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool
         return False
     if req.hard_line and not _names_operation(text, req):
         return False
-    known = {n for _, _, n in _pr_refs(req.target)[0]}
-    if known and known <= {n for _, _, n in _pr_refs(text)[0]}:
+    if _says_every_pr(text, req.target or ""):
         return True
     target = (req.target or "").strip()
     if target and target.lower() not in _GENERIC_NAMES and _exact_target_re(target).search(text):
@@ -1485,7 +1462,7 @@ def _handle_telegram_update_inner(
             raise ca.Declined("hard-line-needs-explicit-words", "a hard line must name the exact operation and target")
         # Both modes: a reply naming another recipient names a different request.
         if _recipient_conflict(ev.text, pending):
-            raise ca.Declined("target-mismatch", "message names a different recipient")
+            raise ca.Declined("target-mismatch", "message names a person; approve with the step and target only")
         if not direct_reply and not named:
             raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
         if _is_command(pending):
@@ -1988,12 +1965,10 @@ def handle_chat_update(
                 for req in store.list_pending()
                 if req.channel == "telegram" and req.chat_id == chat_id and _names_request(text, req, allow_step_only=False)
             ]
-            # Several wait and the reply names a person: which ask he means is a guess, so he must reply to it.
-            names_person = any(not _is_command(req) and _names_someone(text, req) for req in candidates)
-            if len(candidates) == 1 and not names_person:
+            if len(candidates) == 1:
                 chosen = candidates[0]
                 return _take(raw_update, store, chosen, config=config, pending_count=1, **kwargs)
-            if not names_person and not is_bare_yes_no(text) and not (
+            if not is_bare_yes_no(text) and not (
                 isinstance(text, str)
                 and re.match(
                     r"^\s*(?:i\s+approve|yes,?\s+go\s+ahead|yes,?\s+no\s+need\s+to\s+ask(?:\s+me)?\s+again"

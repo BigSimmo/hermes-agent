@@ -521,14 +521,13 @@ def test_hard_line_requires_matching_operation_and_exact_target_via_handle_chat_
         ("yes send discharge-summary to Dr Jones", False),
         ("yes send discharge-summary to Dr Smith and Dr Jones", False),
         ("yes send discharge-summary to jones@example.invalid", False),
-        ("yes send discharge-summary to Dr Smith", True),
-        ("yes, send it to Dr Smith", "low-only"),   # a hard line also needs the exact target typed
+        ("yes send discharge-summary to Dr Smith", False),   # the name is only in the question: asked again
+        ("yes, send it to Dr Smith", False),
+        ("yes send discharge-summary", True),
     ],
 )
-def test_named_recipient_must_be_the_asked_recipient(env, monkeypatch, force_compat, hard_line, text, expect_accept):
+def test_a_named_recipient_is_asked_again(env, monkeypatch, force_compat, hard_line, text, expect_accept):
     """Review 23 Dec 2026: "to Dr Jones" never approves "Send discharge-summary to Dr Smith?", even as a hard line."""
-    if expect_accept == "low-only":
-        expect_accept = hard_line is None
     if force_compat:
         ca = oai.load_channel_approval(AI_RULES_DIR)
         real_take = ca.take_approval
@@ -540,8 +539,6 @@ def test_named_recipient_must_be_the_asked_recipient(env, monkeypatch, force_com
         monkeypatch.setattr(ca, "take_approval", legacy_take)
         monkeypatch.setattr(ca, "check_event", lambda *a, **k: "hard_line" if hard_line else "low", raising=False)
         monkeypatch.setattr(oai, "load_channel_approval", lambda _p: ca)
-    elif expect_accept and hasattr(oai.load_channel_approval(AI_RULES_DIR), "hard_line_words"):
-        expect_accept = False   # the newer shared rule accepts only the words of the ask, so it asks again
     if "jones" in text.lower():
         # Hermes's own rules refuse another recipient even when the shared check is skipped.
         req = SimpleNamespace(target="discharge-summary", step="send", question="Send discharge-summary to Dr Smith?")
@@ -619,17 +616,36 @@ def test_a_person_named_without_a_reply_never_picks_between_waiting_requests(env
 
 
 @pytest.mark.parametrize("target,step,question,text,conflict", [
-    ("letter", "send", "Send the letter to Dr Smith?", "yes, send letter to Dr Smith", False),
-    ("letter", "send", "Send letter to Doctor Smith?", "yes, send letter to dr smith", False),
-    ("letter", "send", "Send letter to <smith@example.invalid>?", "yes, send letter to smith@example.invalid", False),
+    ("letter", "send", "Send the letter to Dr Smith?", "yes, send letter", False),
+    ("letter", "send", "Send the letter to Dr Smith?", "yes, send letter to Dr Smith", True),
+    ("letter", "send", "Send letter to smith@example.invalid?", "yes, send letter to smith@example.invalid", True),
     ("Dr Jones letter", "send", "Send Dr Jones letter to Dr Smith?", "yes, send Dr Jones letter", False),
     ("Dr Jones letter", "send", "Send Dr Jones letter to Dr Smith?", "yes, send Dr Jones letter to Dr Brown", True),
     ("letter to Dr Smith", "send", "Send letter to Dr Smith?", "yes, send letter to Dr Smith", False),
-    ("letter to Dr Jones", "send", "Send letter to Dr Smith?", "yes, send letter to Dr Jones", True),
+    ("letter to Dr Smith", "send", "Send letter to Dr Smith?", "yes, send letter to Dr Jones", True),
+    ("Dr Jones", "send letter", "Send letter from Dr Jones to Dr Smith?", "yes, send letter to Dr Jones", True),
+    ("Dr Jones clinic", "send letter", "Send letter from Dr Jones clinic to Dr Smith?",
+     "yes, send letter to the Dr Jones clinic", True),
+    ("jones@example.invalid", "forward", "Forward jones@example.invalid to smith@example.invalid?",
+     "yes, forward to: jones@example.invalid", True),
+    ("referral to Dr Jones", "send", "Send referral to Dr Jones to Jane Smith?", "yes, send to Dr Jones", True),
 ])
-def test_only_the_one_clear_recipient_may_be_named(target, step, question, text, conflict):
+def test_a_person_may_be_named_only_inside_the_exact_target(target, step, question, text, conflict):
     req = SimpleNamespace(target=target, step=step, question=question)
     assert oai._recipient_conflict(text, req) is conflict
+
+
+@pytest.mark.parametrize("target,text,plain", [
+    ("acme/app#12 acme/web#12", "yes, merge acme/app#12", False),
+    ("acme/app#12 acme/web#12", "yes, merge PR 12", False),
+    ("acme/app#12 acme/web#12", "yes, merge acme/app#12 acme/web#12", True),
+    ("acme/app#12 acme/web#13", "yes, merge PR 12", False),
+    ("acme/app#12", "yes, merge PR 12", True),
+    ("pr-12", "yes, merge acme/app#12", False),
+])
+def test_part_of_a_two_part_ask_is_not_a_yes_to_both(target, text, plain):
+    req = SimpleNamespace(target=target, step="merge", question="Merge both?", hard_line=None)
+    assert (oai._is_plain_approval(text, req) and not oai._explicit_target_conflict(text, req)) is plain
 
 
 def _legacy_dependency(monkeypatch):

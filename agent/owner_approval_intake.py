@@ -626,21 +626,45 @@ def _recipients(text: str) -> set[str]:
     return out | {m.group(0).rstrip(".") for m in _EMAIL_RE.finditer(t)}
 
 
+_ASK_FILLER = frozenset("please can could may should shall i we the a an this that my your".split())
+
+
+def _to_recipients(text: str) -> set[str]:
+    t = _clean_ref_text(text).lower()
+    return ({f"{_TITLES[m.group(2)]} {m.group(3)}" for m in _TO_RECIPIENT_RE.finditer(t)}
+            | {m.group(1).rstrip(".") for m in _TO_EMAIL_RE.finditer(t)})
+
+
 def _asked_recipients(req: PendingOwnerRequest) -> set[str]:
-    """Who the request would go to. When it says "to <someone>", only those count: in "Send letter from Dr Jones
-    to Dr Smith?" Dr Jones is not a recipient. Otherwise anyone it names."""
-    asked = f"{req.question or ''} {req.target or ''}"
-    clean = _clean_ref_text(asked).lower()
-    to = {f"{_TITLES[m.group(2)]} {m.group(3)}" for m in _TO_RECIPIENT_RE.finditer(clean)}
-    to |= {m.group(1).rstrip(".") for m in _TO_EMAIL_RE.finditer(clean)}
-    return to or _recipients(asked)
+    """The one person a reply may name, or nobody. Only an ask that says just "<step> <target> to <person>" is
+    clear enough: a sender, a subject or a second person makes it unclear, and then no name counts."""
+    target, question = (req.target or "").strip(), req.question or ""
+    if _to_recipients(target):   # the target itself says who: "letter to Dr Smith"
+        everyone = _recipients(f"{question} {target}")
+        return everyone if len(everyone) == 1 else set()
+    rest = _clean_ref_text(_exact_target_re(target).sub(" ", question) if target else question).lower().strip(" ?.!")
+    before, to, who = rest.rpartition(" to ")
+    named = _recipients(who)
+    plain = _ASK_FILLER | set(re.findall(r"[a-z0-9]+", (req.step or "").lower()))
+    if not to or len(named) != 1 or not set(re.findall(r"\w+", before)) <= plain:
+        return set()
+    alone = _EMAIL_RE.fullmatch(who.strip(" <>")) or _RECIPIENT_RE.fullmatch(who.strip())
+    return named if alone else set()
+
+
+def _names_someone(text: Any, req: PendingOwnerRequest) -> set[str]:
+    """People the reply names outside the exact target ("Dr Jones letter")."""
+    target = (req.target or "").strip()
+    if not isinstance(text, str):
+        return set()
+    return _recipients(_exact_target_re(target).sub(" ", text) if target and not _to_recipients(target) else text)
 
 
 def _recipient_conflict(text: Any, req: PendingOwnerRequest) -> bool:
-    """True when the reply names a recipient the request did not ask about ("to Dr Jones" for "to Dr Smith?")."""
-    if not isinstance(text, str):
-        return False
-    return bool(_recipients(text) - _asked_recipients(req))
+    """True when the reply names anyone but the one person the request goes to ("to Dr Jones" for "to Dr Smith?")."""
+    if _is_command(req):   # every word is already held to the command's own
+        return bool(_recipients(text if isinstance(text, str) else "") - _recipients(f"{req.question or ''} {req.target or ''}"))
+    return bool(_names_someone(text, req) - _asked_recipients(req))
 
 
 def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: bool = False) -> bool:
@@ -1455,13 +1479,13 @@ def _handle_telegram_update_inner(
                 raise ca.Declined("ambiguous-pending", "multiple requests waiting; reply directly or name the request")
             if _is_bare_affirmative(ev.text) and not direct_reply:
                 raise ca.Declined("bare-without-reply", "bare ok/yes/sure requires a direct reply link")
-        # Both modes: a reply naming another recipient names a different request.
-        if _recipient_conflict(ev.text, pending):
-            raise ca.Declined("target-mismatch", "message names a different recipient")
         # Both modes: hard lines require the exact non-generic target AND matching requested operation;
         # unlinked replies require real identification.
         if hard_line and not _is_command(pending) and (not named or not _names_operation(ev.text, pending)):
             raise ca.Declined("hard-line-needs-explicit-words", "a hard line must name the exact operation and target")
+        # Both modes: a reply naming another recipient names a different request.
+        if _recipient_conflict(ev.text, pending):
+            raise ca.Declined("target-mismatch", "message names a different recipient")
         if not direct_reply and not named:
             raise ca.Declined("not-linked-to-request", "reply directly to or name the request")
         if _is_command(pending):
@@ -1964,10 +1988,12 @@ def handle_chat_update(
                 for req in store.list_pending()
                 if req.channel == "telegram" and req.chat_id == chat_id and _names_request(text, req, allow_step_only=False)
             ]
-            if len(candidates) == 1:
+            # Several wait and the reply names a person: which ask he means is a guess, so he must reply to it.
+            names_person = any(not _is_command(req) and _names_someone(text, req) for req in candidates)
+            if len(candidates) == 1 and not names_person:
                 chosen = candidates[0]
                 return _take(raw_update, store, chosen, config=config, pending_count=1, **kwargs)
-            if not is_bare_yes_no(text) and not (
+            if not names_person and not is_bare_yes_no(text) and not (
                 isinstance(text, str)
                 and re.match(
                     r"^\s*(?:i\s+approve|yes,?\s+go\s+ahead|yes,?\s+no\s+need\s+to\s+ask(?:\s+me)?\s+again"

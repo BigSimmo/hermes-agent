@@ -579,6 +579,15 @@ def test_named_recipient_must_be_the_asked_recipient(env, monkeypatch, force_com
 @pytest.mark.parametrize("question,wrong", [
     ("Send letter from Dr Jones to Dr Smith?", "yes, send letter to Dr Jones"),
     ("Send letter about Mr Brown to smith@example.invalid?", "yes, send letter to Mr Brown"),
+    ("Reply to Dr Jones, send letter to Dr Smith?", "yes, send letter to Dr Jones"),
+    ("Send letter from Dr Jones to Jane Smith <smith@example.invalid>?", "yes, send letter to Dr Jones"),
+    ("Send letter to: Dr Smith from: Dr Jones?", "yes, send letter to Dr Jones"),
+    ("Send Dr Smith the letter from Dr Jones?", "yes, send letter to Dr Jones"),
+    ("Send letter from Dr Jones to Associate Professor Smith?", "yes, send letter to Dr Jones"),
+    ("Send letter to Jane Smith from Dr Jones?", "yes, send letter to Dr Jones"),
+    ("Reply to Dr Jones, send Jane Smith the letter?", "yes, send letter to Dr Jones"),
+    ("Send Jane Smith the letter to Dr Jones?", "yes, send letter to Dr Jones"),
+    ("Send letter to Dr Smith and Dr Jones?", "yes, send letter to Dr Jones"),
 ])
 def test_someone_named_but_not_the_recipient_never_counts(env, hard_line, question, wrong):
     """Review 24 Dec 2026: the sender or subject named in the ask is not who it goes to."""
@@ -591,6 +600,36 @@ def test_someone_named_but_not_the_recipient_never_counts(env, hard_line, questi
                   date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()), reply_to_msg_id="79")
     out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
     assert out is not None and out.status == "declined" and out.record is None and not env.sent
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("other", ["Send letter to Dr Brown and Dr Jones?", "Send letter to Dr Jones?", "Send letter?"])
+def test_a_person_named_without_a_reply_never_picks_between_waiting_requests(env, other):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    for n, question in enumerate(("Send letter to Jane Smith from Dr Jones?", other)):
+        store.register(oai.PendingOwnerRequest(
+            request_id=f"req-{n}", channel="telegram", chat_id=env.owner,
+            asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(), target="letter", step="send", question=question,
+            asked_by="hermes-local", issue_id="JOSA-9999", ask_message_id=str(80 + n)))
+    msg = _tg_msg("yes, send letter to Dr Jones", owner=env.owner, msg_id=123,
+                  date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()))
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is None or out.status == "declined"
+    assert not env.sent
+
+
+@pytest.mark.parametrize("target,step,question,text,conflict", [
+    ("letter", "send", "Send the letter to Dr Smith?", "yes, send letter to Dr Smith", False),
+    ("letter", "send", "Send letter to Doctor Smith?", "yes, send letter to dr smith", False),
+    ("letter", "send", "Send letter to <smith@example.invalid>?", "yes, send letter to smith@example.invalid", False),
+    ("Dr Jones letter", "send", "Send Dr Jones letter to Dr Smith?", "yes, send Dr Jones letter", False),
+    ("Dr Jones letter", "send", "Send Dr Jones letter to Dr Smith?", "yes, send Dr Jones letter to Dr Brown", True),
+    ("letter to Dr Smith", "send", "Send letter to Dr Smith?", "yes, send letter to Dr Smith", False),
+    ("letter to Dr Jones", "send", "Send letter to Dr Smith?", "yes, send letter to Dr Jones", True),
+])
+def test_only_the_one_clear_recipient_may_be_named(target, step, question, text, conflict):
+    req = SimpleNamespace(target=target, step=step, question=question)
+    assert oai._recipient_conflict(text, req) is conflict
 
 
 def _legacy_dependency(monkeypatch):

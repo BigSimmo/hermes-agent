@@ -1176,7 +1176,7 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         return None
 
     async def _hm_owner_approval_reply(
-        self, event: MessageEvent, source: SessionSource
+        self, event: MessageEvent, source: SessionSource, _quick_key: str = ""
     ) -> Optional[str]:
         """Take a Telegram private-chat reply to a pending owner approval request on the shared
         signed ai-rules record. Inert unless ``approvals.owner_intake.enabled`` is explicitly True."""
@@ -1198,23 +1198,21 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
             if pending_store.get_for_chat("telegram", str(getattr(source, "chat_id", "") or "")) is not None:
                 _oai.logger.warning("Owner approval intake refused: missing raw Telegram update (code=missing-raw-update)")
             return None
-        http_post = getattr(self, "_owner_approval_http_post", None)
-        now_fn = getattr(self, "_owner_approval_now", None)
-        now_val = now_fn() if callable(now_fn) else None
+        running = bool(_quick_key) and self._is_session_running(_quick_key)
+        if running and _oai.is_refusal(raw_message):
+            # "stop" cancels a yes or a request here and still goes on to the running job.
+            await self._withdraw_owner_approval(event, "handle_chat_update")
+            return None
         # Only replies to a pending request, or yes/no answers, are taken; the rest goes to the agent.
-        outcome = await asyncio.to_thread(
-            _oai.handle_chat_update,
-            raw_message,
-            pending_store,
-            config=intake_cfg,
-            inbound=True,
-            edited_override=bool(getattr(event, "edit_revision", None)),
-            http_post=http_post,
-            now=now_val,
-        )
-        if outcome is not None and outcome.status in ("accepted", "declined", "delivery_failed"):
-            return outcome.reply_text
-        return None
+        outcome = await self._offer_owner_message(event, "handle_chat_update")
+        if outcome is None or outcome.status not in ("accepted", "declined", "withdrawn", "delivery_failed"):
+            return None
+        if outcome.code == "withdrawal-failed" or running and (outcome.status == "withdrawn" or (
+                outcome.status == "declined" and _oai.is_refusal(raw_message, even_after_yes=True))):
+            event._owner_approval_offered = True
+            await self._tell_owner(event, outcome.reply_text)
+            return None
+        return outcome.reply_text
 
     async def _hm_pending_reply_intercepts(
         self, event: MessageEvent, source: SessionSource, _quick_key: str
@@ -1225,7 +1223,7 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         from gateway.session_ingress import executing_admission
         if not event.allow_gateway_control or getattr(event, "_fifo_only", False) or executing_admission.get():
             return None
-        _reply = await self._hm_owner_approval_reply(event, source)
+        _reply = await self._hm_owner_approval_reply(event, source, _quick_key)
         if _reply is None:
             _reply = self._hm_update_prompt_reply(event, _quick_key)
         if _reply is None:
@@ -1367,6 +1365,10 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
 
         _paused_notice = self._hm_estop_gate(event, source, is_internal)
         if _paused_notice is not None:
+            if _paused_notice:   # taking a yes back starts no work, so a pause doesn't hold it up
+                _taken_back = await self._offer_owner_message(event, "handle_withdrawal")
+                if _taken_back is not None and _taken_back.reply_text:
+                    return f"{_taken_back.reply_text}\n\n{_paused_notice}"
             return _paused_notice
 
         _quick_key = self._session_key_for_source(source)

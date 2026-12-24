@@ -1,0 +1,12 @@
+#!/bin/sh
+# Move the Switchboard tunnel token (a Fly secret) out of the s6 container environment into
+# a root-only env dir, before any service or the CMD starts. with-contenv services, the CMD
+# and the hermes agent therefore never see TUNNEL_TOKEN. Only hermes-tunnel reads the copy,
+# as root through s6-envdir, before it drops to nobody. /run is tmpfs, so this repeats on every boot.
+set -eu
+src=/run/s6/container_environment/TUNNEL_TOKEN
+install -d -o root -g root -m 0700 /run/hermes-tunnel /run/hermes-tunnel/env
+if [ -f "$src" ]; then
+    install -o root -g root -m 0400 "$src" /run/hermes-tunnel/env/TUNNEL_TOKEN
+    rm -f "$src"
+fi

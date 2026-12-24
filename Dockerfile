@@ -465,6 +465,22 @@ RUN set -eu; \
 # /etc/cont-init.d/02-reconcile-profiles (Phase 4 Task 4.0).
 COPY docker/s6-rc.d/ /etc/s6-overlay/s6-rc.d/
 
+# ---------- Switchboard text endpoint (off by default) ----------
+# Root-owned copies of agent-estate vm/switchboard files at 96016bb5. The hermes-text and
+# hermes-tunnel services stay down unless HERMES_TEXT is set. cloudflared is installed only
+# when the build passes both CLOUDFLARED_VERSION and its CLOUDFLARED_SHA256. No secrets are in the image.
+COPY --chown=root:root --chmod=0644 docker/switchboard/hermes-answer.py docker/switchboard/hermes-cloud-answer.py docker/switchboard/hermes-text-endpoint.py /opt/switchboard/
+ARG CLOUDFLARED_VERSION=
+ARG CLOUDFLARED_SHA256=
+RUN set -eu; chmod 0755 /opt/switchboard; \
+    if [ -n "${CLOUDFLARED_VERSION}" ] && [ -n "${CLOUDFLARED_SHA256}" ]; then \
+        case "${TARGETARCH:-amd64}" in amd64) cf_arch=amd64 ;; arm64) cf_arch=arm64 ;; *) exit 1 ;; esac; \
+        curl -fsSL --retry 3 -o /tmp/cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${cf_arch}"; \
+        printf '%s  %s\n' "${CLOUDFLARED_SHA256}" /tmp/cloudflared | sha256sum -c -; \
+        install -o root -g root -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared; rm -f /tmp/cloudflared; \
+    fi
+
 # stage2-hook handles UID/GID remap, volume chown, config seeding,
 # skills sync — all the work the old entrypoint.sh did before
 # `exec hermes`. Wired in as cont-init.d/01- so it
@@ -479,6 +495,7 @@ RUN mkdir -p /etc/cont-init.d && \
     chmod +x /etc/cont-init.d/01-hermes-setup
 COPY --chmod=0755 docker/cont-init.d/015-supervise-perms /etc/cont-init.d/015-supervise-perms
 COPY --chmod=0755 docker/cont-init.d/02-reconcile-profiles /etc/cont-init.d/02-reconcile-profiles
+COPY --chmod=0755 docker/cont-init.d/03-switchboard-tunnel-token /etc/cont-init.d/03-switchboard-tunnel-token
 
 # ---------- Runtime ----------
 ENV HERMES_WEB_DIST=/opt/hermes/hermes_cli/web_dist

@@ -450,7 +450,7 @@ def test_pr_reference_table():
         ("yes, delete delete-guard", "delete-guard", "delete", "unrecoverable-delete", True),
         ("yes, wa-health-mail", "wa-health-mail", "send-reply", "wa-health-send", False),
         ("yes, draft wa-health-mail reply", "wa-health-mail", "send-reply", "wa-health-send", False),
-        ("yes, send wa-health-mail reply", "wa-health-mail", "send-reply", "wa-health-send", True),
+        ("yes, send wa-health-mail reply", "wa-health-mail", "send-reply", "wa-health-send", False),
         ("yes, draft wa-health-mail reply to Dr Smith", "wa-health-mail", "send-reply", "wa-health-send", False),
         ("yes, send reply wa-health-mail", "wa-health-mail", "send-reply", "wa-health-send", True),
         ("yes, prod-db", "prod-db", "exec-approval", "unrecoverable-delete", False),
@@ -632,7 +632,7 @@ def test_a_person_named_without_a_reply_never_picks_between_waiting_requests(env
 ])
 def test_a_person_may_be_named_only_inside_the_exact_target(target, step, question, text, conflict):
     req = SimpleNamespace(target=target, step=step, question=question)
-    assert oai._recipient_conflict(text, req) is conflict
+    assert oai._is_plain_approval(text, req) is not conflict
 
 
 @pytest.mark.parametrize("target,text,plain", [
@@ -645,6 +645,25 @@ def test_a_person_may_be_named_only_inside_the_exact_target(target, step, questi
 ])
 def test_part_of_a_two_part_ask_is_not_a_yes_to_both(target, text, plain):
     req = SimpleNamespace(target=target, step="merge", question="Merge both?", hard_line=None)
+    assert (oai._is_plain_approval(text, req) and not oai._explicit_target_conflict(text, req)) is plain
+
+
+@pytest.mark.parametrize("target,step,text,plain", [
+    ("Jane Smith", "send letter", "yes, send letter to Jane Smith", False),
+    ("Jones clinic", "send letter", "yes, send letter to the Jones clinic", False),
+    ("Dr Jones", "send letter", "yes, send Dr Jones the letter", False),
+    ("Jane Smith", "send letter", "yes, send Jane Smith the letter", False),
+    ("letter to Dr Smith", "send", "yes, send letter to Dr Smith", True),
+    ("letter", "send", "yes, send letter please", True),
+    ("PRs 12, 13, and 14", "merge", "yes, merge PRs 12 and 13", False),
+    ("PRs 12-14", "merge", "yes, merge PR 12", False),
+    ("PRs 12 13", "merge", "yes, merge PR 12", False),
+    ("PR 12 and staging-db", "merge", "yes, merge PR 12", False),
+    ("acme/app#12 and 13", "merge", "yes, merge acme/app#12", False),
+    ("PRs 12 and 13", "merge", "yes, merge PRs 12 and 13", True),
+])
+def test_the_target_is_what_it_is_about_and_all_of_it(target, step, text, plain):
+    req = SimpleNamespace(target=target, step=step, question="?", hard_line=None)
     assert (oai._is_plain_approval(text, req) and not oai._explicit_target_conflict(text, req)) is plain
 
 

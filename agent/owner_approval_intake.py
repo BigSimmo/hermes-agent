@@ -516,7 +516,10 @@ def _pr_refs(text: str) -> tuple[list[tuple[Optional[str], Optional[str], int]],
 
 def _says_every_pr(text: str, target: str) -> bool:
     """The reply names every PR in the target. With #12 in two repositories a bare "#12" names neither."""
-    known, covered = set(_pr_refs(target)[0]), set()
+    refs, left, _ = _pr_refs(target)
+    if re.sub(r"\band\b|[\W_]", "", left, flags=re.IGNORECASE):
+        return False   # "PRs 12-14", "PR 12 and staging-db": more than its PR numbers, so only the exact target will do
+    known, covered = set(refs), set()
     for owner, repo, num in _pr_refs(text)[0]:
         hits = [k for k in known if k[2] == num and repo in (None, k[1]) and owner in (None, k[0])]
         if len(hits) == 1:
@@ -645,10 +648,19 @@ def _recipient_conflict(text: Any, req: PendingOwnerRequest) -> bool:
         return bool(_recipients(text) - _recipients(f"{req.question or ''} {req.target or ''}"))
     target = (req.target or "").strip()
     rest = _exact_target_re(target).sub(" ", text) if target else text
-    # "send letter to Dr Jones" when the target is "Dr Jones": he says where it goes, not what it is about.
-    if _recipients(target) and re.search(r"\b(?:to|for|with|cc)\b", rest, re.IGNORECASE):
-        return True
     return bool(_recipients(rest))
+
+
+_SENDS_RE = re.compile(r"\b(?:to|for|with|cc|bcc|from|via)\b", re.IGNORECASE)
+
+
+def _says_where_it_goes(rest: str, req: PendingOwnerRequest) -> bool:
+    """Words around the target that make it a destination: "send letter to <target>", "send <target> the letter".
+    ``rest`` is the reply with each exact target replaced by a NUL."""
+    step = {w for w in re.findall(r"[a-z0-9]+", (req.step or "").lower())}
+    if any(m.group(0).lower() not in step for m in _SENDS_RE.finditer(rest)):
+        return True
+    return bool(step & set(re.findall(r"[a-z0-9]+", rest.rpartition("\0")[2]))) if "\0" in rest else False
 
 
 def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: bool = False) -> bool:
@@ -657,6 +669,8 @@ def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: b
     target = (req.target or "").strip()
     named = bool(target) and bool(_exact_target_re(target).search(rest))
     if named:
+        if _says_where_it_goes(_exact_target_re(target).sub(" \0 ", rest), req):
+            return False
         rest = _exact_target_re(target).sub(" ", rest)
     if _says_every_pr(rest, target):
         named, rest = True, re.sub(r"<\s*>|\(\s*\)", " ", _pr_refs(rest)[1])

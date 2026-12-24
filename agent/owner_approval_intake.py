@@ -516,8 +516,8 @@ def _pr_refs(text: str) -> tuple[list[tuple[Optional[str], Optional[str], int]],
 
 def _says_every_pr(text: str, target: str) -> bool:
     """The reply names every PR in the target. With #12 in two repositories a bare "#12" names neither."""
-    refs, left, _ = _pr_refs(target)
-    if re.sub(r"\band\b|[\W_]", "", left, flags=re.IGNORECASE):
+    refs, left, unclear = _pr_refs(target)
+    if unclear or re.sub(r"\band\b|[\W_]", "", left, flags=re.IGNORECASE):
         return False   # "PRs 12-14", "PR 12 and staging-db": more than its PR numbers, so only the exact target will do
     known, covered = set(refs), set()
     for owner, repo, num in _pr_refs(text)[0]:
@@ -657,10 +657,12 @@ _SENDS_RE = re.compile(r"\b(?:to|for|with|cc|bcc|from|via)\b", re.IGNORECASE)
 def _says_where_it_goes(rest: str, req: PendingOwnerRequest) -> bool:
     """Words around the target that make it a destination: "send letter to <target>", "send <target> the letter".
     ``rest`` is the reply with each exact target replaced by a NUL."""
-    step = {w for w in re.findall(r"[a-z0-9]+", (req.step or "").lower())}
-    if any(m.group(0).lower() not in step for m in _SENDS_RE.finditer(rest)):
+    step = re.findall(r"[a-z0-9]+", (req.step or "").lower())
+    # "to" belongs to the step only when the whole step is typed in one piece ("send letter to GP").
+    whole = r"(?<![\w-])" + r"[\s_-]+".join(step) + r"(?![\w-])"
+    if _SENDS_RE.search(re.sub(whole, " ", rest, flags=re.IGNORECASE) if step else rest):
         return True
-    return bool(step & set(re.findall(r"[a-z0-9]+", rest.rpartition("\0")[2]))) if "\0" in rest else False
+    return bool(set(step) & set(re.findall(r"[a-z0-9]+", rest.rpartition("\0")[2]))) if "\0" in rest else False
 
 
 def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: bool = False) -> bool:

@@ -1,16 +1,18 @@
 #!/command/with-contenv sh
 # shellcheck shell=sh
-# Cloudflare tunnel for hermes-text.joshsimpson.me to 127.0.0.1:8765. It stays off unless
-# HERMES_TEXT is truthy, TUNNEL_TOKEN (a Fly secret, never in the image) is set, and the
-# image was built with a pinned cloudflared. It runs as nobody.
+# Cloudflare tunnel for hermes-text.joshsimpson.me to 127.0.0.1:8765. Off unless HERMES_TEXT
+# is truthy, the image has a pinned cloudflared, and cont-init 03 moved TUNNEL_TOKEN (a Fly
+# secret, never in the image) into /run/hermes-tunnel/env. The token is read by s6-envdir
+# as root, never passed on a command line, and cloudflared runs as nobody.
 case "${HERMES_TEXT:-}" in
     1|true|TRUE|True|yes|YES|Yes) ;;
     *) exit 0 ;;
 esac
-if [ -z "${TUNNEL_TOKEN:-}" ] || [ ! -x /usr/local/bin/cloudflared ]; then
+if [ ! -s /run/hermes-tunnel/env/TUNNEL_TOKEN ] || [ ! -x /usr/local/bin/cloudflared ]; then
     echo "hermes-tunnel: token or cloudflared missing, staying off" >&2
-    exit 0
+    exit 125
 fi
 cd /
-exec s6-setuidgid nobody env -i PATH=/usr/bin:/bin HOME=/tmp TUNNEL_TOKEN="$TUNNEL_TOKEN" \
-    /usr/local/bin/cloudflared tunnel --no-autoupdate run
+exec env -i PATH=/usr/bin:/bin HOME=/tmp \
+    /command/s6-envdir /run/hermes-tunnel/env \
+    /command/s6-setuidgid nobody /usr/local/bin/cloudflared tunnel --no-autoupdate run

@@ -33,13 +33,13 @@ def test_off_unless_switched_on(service, value):
 
 def test_text_stays_off_without_access_config():
     result = run(SERVICES / "hermes-text" / "run", {"HERMES_TEXT": "1", "ACCESS_TEAM_DOMAIN": "synthetic.example"})
-    assert result.returncode == 0
+    assert result.returncode == 125
     assert "unset, staying off" in result.stderr
 
 
 def test_tunnel_stays_off_without_token():
     result = run(SERVICES / "hermes-tunnel" / "run", {"HERMES_TEXT": "1"})
-    assert result.returncode == 0
+    assert result.returncode == 125
     assert "staying off" in result.stderr
 
 
@@ -50,3 +50,24 @@ def test_endpoint_is_loopback_and_files_are_vendored_unchanged():
     dockerfile = (ROOT / "Dockerfile").read_text()
     assert "--chown=root:root --chmod=0644 docker/switchboard/" in dockerfile
     assert "TUNNEL_TOKEN" not in dockerfile
+
+
+def test_misconfigured_run_stays_down_even_when_switched_on():
+    finish = SERVICES / "hermes-text" / "finish"
+    result = subprocess.run(["sh", str(finish), "125"], env={"PATH": "/usr/bin:/bin", "HERMES_TEXT": "1"}, timeout=10)
+    assert result.returncode == 125
+
+
+def test_kill_switch_is_armed_once_per_boot():
+    text = (SERVICES / "hermes-text" / "run").read_text()
+    assert "if [ ! -e /run/hermes-text.armed ]; then" in text
+    assert text.index("/run/hermes-text.armed ]") < text.index(": > /etc/hermes-text/enabled")
+
+
+def test_tunnel_token_never_reaches_the_environment_or_argv():
+    init = (ROOT / "docker" / "cont-init.d" / "03-switchboard-tunnel-token").read_text()
+    assert "rm -f \"$src\"" in init and "-m 0400" in init
+    tunnel = (SERVICES / "hermes-tunnel" / "run").read_text()
+    assert "TUNNEL_TOKEN=" not in tunnel
+    assert "s6-envdir /run/hermes-tunnel/env" in tunnel
+    assert "03-switchboard-tunnel-token" in (ROOT / "Dockerfile").read_text()

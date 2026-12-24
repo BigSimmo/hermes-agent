@@ -1,6 +1,8 @@
 #!/command/with-contenv sh
 # shellcheck shell=sh
-# Exit 125 (do not restart) when switched off, so the slot reports down. Same pattern as dashboard.
+# Exit 125 (do not restart) when switched off or misconfigured, so the slot reports down
+# instead of restart-looping. Same pattern as dashboard. $1 is the run script's exit code.
+if [ "${1:-}" = 125 ]; then exit 125; fi
 case "${HERMES_TEXT:-}" in
     1|true|TRUE|True|yes|YES|Yes) exit 0 ;;
     *) exit 125 ;;

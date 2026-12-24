@@ -7,7 +7,8 @@ thinking off is trying to stop paying for.  The disable has to be sent:
 
     thinking: {"type": "disabled"}
 
-Reasoning-mandatory families (claude-fable, claude-mythos, claude-opus-5-5)
+Reasoning-mandatory families (claude-fable, claude-mythos, claude-opus-5-5,
+claude-opus-5-6, claude-sonnet-5-6)
 reject that with an HTTP 400, so they keep the omission — a
 silently-ignored disable is a much better failure than a dead turn.
 
@@ -60,9 +61,11 @@ class TestThinkingOffIsSentExplicitly:
         assert "output_config" not in kwargs
 
     @pytest.mark.parametrize("model", ["anthropic/claude-fable-5", "claude-opus-5-5", "anthropic/claude-opus-5.5",
-                                       "claude-mythos-5-1", "anthropic/claude-mythos-5.1"])
+                                       "claude-mythos-5-1", "anthropic/claude-mythos-5.1",
+                                       "claude-opus-5-6", "anthropic/claude-opus-5.6",
+                                       "claude-sonnet-5-6", "anthropic/claude-sonnet-5.6"])
     def test_mandatory_thinking_models_keep_the_omission(self, model: str) -> None:
-        """Fable, Mythos and Opus 5.5 answer a disable with HTTP 400, so don't send one."""
+        """Fable, Mythos, Opus 5.5 and the 5.6 models answer a disable with HTTP 400, so don't send one."""
         kwargs = _kwargs(model, {"enabled": False})
         assert "thinking" not in kwargs
 
@@ -72,6 +75,11 @@ class TestThinkingOffIsSentExplicitly:
         Sonnet 5 still takes the plain disable."""
         assert _kwargs(model, {"enabled": False})["thinking"] == {"type": "between_tools"}
         assert _kwargs("claude-sonnet-5", {"enabled": False})["thinking"] == {"type": "disabled"}
+
+    @pytest.mark.parametrize("model", ["claude-sonnet-5-6", "anthropic/claude-sonnet-5.6"])
+    def test_sonnet_56_gets_no_between_tools(self, model: str) -> None:
+        """Sonnet 5.6 400s on ``between_tools`` as well as ``disabled``: thinking stays omitted."""
+        assert "thinking" not in _kwargs(model, {"enabled": False})
 
     def test_legacy_manual_thinking_models_keep_the_omission(self) -> None:
         """Pre-4.6 thinking is opt-in via budget_tokens: absence IS off."""
@@ -103,6 +111,13 @@ class TestEnablePathIsUnchanged:
         kwargs = _kwargs("anthropic/claude-fable-5", {"enabled": True, "effort": "max"})
         assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert kwargs["output_config"] == {"effort": "max"}
+
+    @pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6"])
+    def test_56_models_think_adaptively_with_the_chosen_effort(self, model: str) -> None:
+        kwargs = _kwargs(model, {"enabled": True, "effort": "xhigh"})
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert kwargs["output_config"] == {"effort": "xhigh"}
+        assert kwargs["max_tokens"] == 4096
 
     def test_legacy_enable_still_sends_budget_tokens(self) -> None:
         kwargs = _kwargs("claude-sonnet-4-5", {"enabled": True, "effort": "high"})

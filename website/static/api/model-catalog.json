@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-10-26T19:00:43Z",
+  "updated_at": "2026-12-23T13:09:57Z",
   "metadata": {
     "source": "hermes-agent repo",
     "docs": "https://hermes-agent.nousresearch.com/docs/reference/model-catalog"
@@ -35,10 +35,6 @@
         {
           "id": "anthropic/claude-opus-4.8",
           "description": ""
-        },
-        {
-          "id": "anthropic/claude-opus-4.8-fast",
-          "description": "2x price, higher output speed"
         },
         {
           "id": "anthropic/claude-sonnet-5.5",

@@ -100,7 +100,12 @@ _NO_XHIGH_CLAUDE_SUBSTRINGS = ("claude-opus-4-6", "claude-opus-4.6", "claude-son
 # Adaptive families where thinking is mandatory: ``thinking: {"type": "disabled"}`` answers HTTP
 # 400 (Portal flags them ``reasoning.mandatory``). The failure is asymmetric — a missing entry
 # 400s the turn, a spurious one only leaves thinking on — so when in doubt, add the family.
-_MANDATORY_THINKING_CLAUDE_SUBSTRINGS = ("claude-fable", "claude-mythos", "claude-opus-5-5", "claude-opus-5.5")
+_MANDATORY_THINKING_CLAUDE_SUBSTRINGS = (
+    "claude-fable", "claude-mythos", "claude-opus-5-5", "claude-opus-5.5", "claude-opus-5-6", "claude-opus-5.6",
+    "claude-sonnet-5-6", "claude-sonnet-5.6",
+)
+# Claude Opus 5.6 / Sonnet 5.6 also 400 on ``between_tools`` and ``budget_tokens``: effort is the
+# only control, so they are mandatory, not between-tools.
 # Families whose documented "off" is ``thinking: {"type": "between_tools"}`` (no up-front thinking,
 # short notes between tool calls): ``disabled`` 400s there with a message pointing at it.
 _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS = ("claude-sonnet-5-5", "claude-sonnet-5.5")
@@ -121,7 +126,7 @@ def _model_matches(model: str, substrings) -> bool:
 # ``claude-fable`` = Mythos-class named models (1M context); ``minimax`` is a third-party
 # Anthropic-compatible endpoint; DashScope enforces ``qwen3`` max_tokens in [1, 65536].
 _ANTHROPIC_OUTPUT_LIMITS = {
-    "claude-fable": 128_000, "claude-sonnet-5": 128_000, "claude-opus-4-8": 128_000,
+    "claude-fable": 128_000, "claude-opus-5": 128_000, "claude-sonnet-5": 128_000, "claude-opus-4-8": 128_000,
     "claude-opus-4-7": 128_000, "claude-opus-4-6": 128_000, "claude-sonnet-4-6": 64_000,
     "claude-opus-4-5": 64_000, "claude-sonnet-4-5": 64_000, "claude-haiku-4-5": 64_000,
     "claude-opus-4": 32_000, "claude-sonnet-4": 64_000, "claude-3-7-sonnet": 128_000,
@@ -217,7 +222,7 @@ def _forbids_sampling_params(model: str) -> bool:
 
 
 def _supports_fast_mode(model: str) -> bool:
-    """True for models accepting ``speed: "fast"`` (Opus 4.8 / Opus 5 / Opus 5.5, Claude API only).
+    """True for models accepting ``speed: "fast"`` (Opus 5 / Opus 5.5, Claude API only).
     The list lives in ``agent.model_metadata`` so the wire gate and the ``/fast`` toggle agree."""
     from agent.model_metadata import is_anthropic_fast_mode_model
 
@@ -376,8 +381,9 @@ def _attribution_headers() -> dict[str, str]:
 
 
 def _client_timeout(timeout):
-    """httpx.Timeout with the caller's read timeout (default 900s) and a 10s connect."""
-    from httpx import Timeout
+    """httpx2.Timeout (anthropic 1.x's HTTP layer) with the caller's read timeout (default 900s) and a
+    10s connect."""
+    from httpx2 import Timeout
     read = timeout if (isinstance(timeout, (int, float)) and timeout > 0) else 900.0
     return Timeout(timeout=float(read), connect=10.0)
 
@@ -402,7 +408,7 @@ def _build_anthropic_client_with_bearer_hook(
 ):
     """Anthropic-on-Foundry Entra ID variant of :func:`build_anthropic_client`. The SDK stores
     ``api_key``/``auth_token`` as static strings, so per-request bearer refresh (Microsoft's
-    documented Foundry pattern) uses a custom ``httpx.Client`` whose request hook mints a fresh JWT
+    documented Foundry pattern) uses a custom ``httpx2.Client`` whose request hook mints a fresh JWT
     and rewrites ``Authorization``; the SDK skips its own auth when ``http_client`` is given. The
     placeholder ``auth_token`` is still required at construction and makes any leak diagnosable."""
     sdk = _require_sdk("Azure Foundry Anthropic-style endpoints with Entra ID auth", verb="Install with")
@@ -646,6 +652,25 @@ def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max
 # OpenAI tool_choice -> Anthropic; any other string is a forced tool name.
 _TOOL_CHOICE_MAP = {None: {"type": "auto"}, "auto": {"type": "auto"}, "required": {"type": "any"}}
 
+# First version of each Claude family that answers a forced ``tool_choice`` (``{"type": "any"}`` or
+# ``{"type": "tool", ...}``) with HTTP 400 "tool_choice: type "tool" and "any" are not supported for
+# this model." (Messages, Batches and count_tokens alike): Fable/Mythos 5.1, Opus 5.5, Sonnet 5.5.
+# Later versions of these families inherit it. Haiku (5.5 included) still accepts forced use.
+_FORCED_TOOL_CHOICE_REJECTED_FROM = {"fable": (5, 1), "mythos": (5, 1), "opus": (5, 5), "sonnet": (5, 5)}
+
+
+def _rejects_forced_tool_choice(model: str) -> bool:
+    """True when ``model`` 400s on a forced ``tool_choice`` (``any`` or a named tool). Version-gated
+    so date-stamped, dotted and vendor-prefixed ids resolve; ids the parser can't read keep forcing."""
+    from agent.anthropic_thinking_policy import claude_family_version
+
+    parsed = claude_family_version(model)
+    if parsed is None:
+        return False
+    family, version = parsed
+    threshold = _FORCED_TOOL_CHOICE_REJECTED_FROM.get(family)
+    return threshold is not None and version >= threshold
+
 
 def build_anthropic_kwargs(
     model: str, messages: list[dict], tools: Optional[list[dict]], max_tokens: Optional[int],
@@ -687,6 +712,11 @@ def build_anthropic_kwargs(
             kwargs["tool_choice"] = _TOOL_CHOICE_MAP.get(tool_choice) or {
                 "type": "tool", "name": to_wire(tool_choice) if to_wire else tool_choice
             }
+            # Newer Claude families reject forced tool use outright; ``auto`` keeps the turn alive
+            # (the tools stay offered) instead of a hard 400 that kills the turn and fallback chain.
+            if kwargs["tool_choice"]["type"] in ("any", "tool") and _rejects_forced_tool_choice(model):
+                logger.debug("tool_choice %r downgraded to auto: %s rejects forced tool use", tool_choice, model)
+                kwargs["tool_choice"] = {"type": "auto"}
     # Map reasoning_config to Anthropic's thinking parameter. Claude 4.6+ models use adaptive thinking +
     # output_config.effort. Older models use manual thinking with budget_tokens. MiniMax Anthropic-compat
     # endpoints support thinking (manual mode only, not adaptive). Haiku through 4.5 gets no thinking
@@ -720,12 +750,31 @@ def build_anthropic_kwargs(
 _RESPONSES_ONLY_KWARGS = frozenset({"instructions", "input", "store", "parallel_tool_calls"})
 
 
+_SAMPLING_PARAMS = ("temperature", "top_p", "top_k")
+
+
+def _move_sampling_params_to_extra_body(api_kwargs: dict[str, Any]) -> None:
+    """anthropic 1.x dropped ``temperature``/``top_p``/``top_k`` from the Messages method signatures
+    (passing one is a TypeError), while API version 2023-06-01 still accepts them on the models
+    that allow them (Claude 4.6 and older, manual-thinking ``temperature: 1``, compatible endpoints).
+    ``extra_body`` puts them in the request JSON unchanged. A key already in ``extra_body`` wins."""
+    moved = {key: api_kwargs.pop(key) for key in _SAMPLING_PARAMS if key in api_kwargs}
+    moved = {key: value for key, value in moved.items() if value is not None}
+    if moved:
+        extra_body = api_kwargs.get("extra_body")
+        extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
+        api_kwargs["extra_body"] = {**moved, **extra_body}
+
+
 def sanitize_anthropic_kwargs(api_kwargs: Any, *, log_prefix: str = "") -> Any:
-    """Drop Responses-API-only keys before an Anthropic Messages SDK call. Boundary guard for
+    """Drop Responses-API-only keys before an Anthropic Messages SDK call, and move sampling params
+    into ``extra_body`` for anthropic 1.x (see ``_move_sampling_params_to_extra_body``). Boundary guard for
     api_mode-flip races (a concurrent auxiliary call mutating a shared agent between kwargs build
     and dispatch): a Responses-shaped payload reaching ``messages.stream()`` dies with a
     non-retryable TypeError that takes the whole turn and fallback chain with it. Mutates and
     returns ``api_kwargs``; logs a WARNING so the race stays visible."""
+    if isinstance(api_kwargs, dict):
+        _move_sampling_params_to_extra_body(api_kwargs)
     leaked = _RESPONSES_ONLY_KWARGS.intersection(api_kwargs) if isinstance(api_kwargs, dict) else ()
     if leaked:
         for key in leaked:

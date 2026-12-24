@@ -617,6 +617,7 @@ _TITLES = {"dr": "dr", "doctor": "dr", "prof": "prof", "professor": "prof", "mr"
 _RECIPIENT_RE = re.compile(r"\b(doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*)", re.IGNORECASE)
 _TO_RECIPIENT_RE = re.compile(r"\bto\s+((doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*))")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_TO_EMAIL_RE = re.compile(r"\bto\s+<?(" + _EMAIL_RE.pattern + ")")
 
 
 def _recipients(text: str) -> set[str]:
@@ -625,11 +626,21 @@ def _recipients(text: str) -> set[str]:
     return out | {m.group(0).rstrip(".") for m in _EMAIL_RE.finditer(t)}
 
 
+def _asked_recipients(req: PendingOwnerRequest) -> set[str]:
+    """Who the request would go to. When it says "to <someone>", only those count: in "Send letter from Dr Jones
+    to Dr Smith?" Dr Jones is not a recipient. Otherwise anyone it names."""
+    asked = f"{req.question or ''} {req.target or ''}"
+    clean = _clean_ref_text(asked).lower()
+    to = {f"{_TITLES[m.group(2)]} {m.group(3)}" for m in _TO_RECIPIENT_RE.finditer(clean)}
+    to |= {m.group(1).rstrip(".") for m in _TO_EMAIL_RE.finditer(clean)}
+    return to or _recipients(asked)
+
+
 def _recipient_conflict(text: Any, req: PendingOwnerRequest) -> bool:
     """True when the reply names a recipient the request did not ask about ("to Dr Jones" for "to Dr Smith?")."""
     if not isinstance(text, str):
         return False
-    return bool(_recipients(text) - _recipients(f"{req.question or ''} {req.target or ''}"))
+    return bool(_recipients(text) - _asked_recipients(req))
 
 
 def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: bool = False) -> bool:
@@ -652,7 +663,7 @@ def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: b
     # "... to Dr Smith": dropped only when it is the recipient the request asked about (never "to Dr Jones").
     if _recipient_conflict(text, req):
         return False
-    allowed = _recipients(f"{req.question or ''} {target}")
+    allowed = _asked_recipients(req)
     rest = _TO_RECIPIENT_RE.sub(
         lambda m: " " if f"{_TITLES[m.group(2)]} {m.group(3)}" in allowed else m.group(0), rest
     )
@@ -1533,7 +1544,7 @@ def handle_telegram_update(raw_update: Any, pending: PendingOwnerRequest, **kwar
 # ---------------------------------------------------------------------------
 # Taking a recorded yes back
 #
-# This cancels Hermes's own copy: its signature is removed from the record file, so every reader then refuses it.
+# This cancels Hermes's own copy: its signature is removed from the record file, so every reader of that file then refuses it.
 # The owner is told what was cancelled, and a note is left on the task.
 # ---------------------------------------------------------------------------
 

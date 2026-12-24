@@ -574,6 +574,25 @@ def test_named_recipient_must_be_the_asked_recipient(env, monkeypatch, force_com
         assert env.sent == []
 
 
+@requires_ai_rules
+@pytest.mark.parametrize("hard_line", [None, "patient-data"], ids=["low", "hard"])
+@pytest.mark.parametrize("question,wrong", [
+    ("Send letter from Dr Jones to Dr Smith?", "yes, send letter to Dr Jones"),
+    ("Send letter about Mr Brown to smith@example.invalid?", "yes, send letter to Mr Brown"),
+])
+def test_someone_named_but_not_the_recipient_never_counts(env, hard_line, question, wrong):
+    """Review 24 Dec 2026: the sender or subject named in the ask is not who it goes to."""
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="req-from", channel="telegram", chat_id=env.owner,
+        asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(), target="letter", step="send", question=question,
+        asked_by="hermes-local", issue_id="JOSA-9999", hard_line=hard_line, ask_message_id="79"))
+    msg = _tg_msg(wrong, owner=env.owner, msg_id=122,
+                  date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()), reply_to_msg_id="79")
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is not None and out.status == "declined" and out.record is None and not env.sent
+
+
 def _legacy_dependency(monkeypatch):
     """Present the pre-#780 signature with no upstream checks, so only the local rules can refuse."""
     ca = oai.load_channel_approval(AI_RULES_DIR)

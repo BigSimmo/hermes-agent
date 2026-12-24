@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agent import owner_approval_intake as oai
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_busy import GatewayBusySessionMixin
 from gateway.run_inbound import GatewayInboundMixin
 from gateway.session import SessionSource
 from hermes_cli.config_defaults import DEFAULT_CONFIG
@@ -468,7 +469,7 @@ def test_hard_line_bare_yes_refused_and_explicit_words_accepted(intake_env, capl
     assert no_target.code == "hard-line-needs-explicit-words" and no_target.record is None
 
     accepted = oai.handle_telegram_update(
-        _tg_update(text="Yes, send wa-health-mail reply to Dr Smith", message_id=51, reply_to_message={"message_id": 40}),
+        _tg_update(text="Yes, send reply wa-health-mail", message_id=51, reply_to_message={"message_id": 40}),
         hard_pending,
         config=cfg,
         http_post=intake_env.http_post,
@@ -505,6 +506,14 @@ def test_non_inbound_text_is_always_refused(intake_env):
 # ---------------------------------------------------------------------------
 
 
+def _bind_owner_checks(runner):
+    """Give a stand-in runner the gateway's own approval checks."""
+    from gateway.run_busy import GatewayBusySessionMixin as Busy
+    runner._OWNER_CHECK_WAIT_S = Busy._OWNER_CHECK_WAIT_S
+    for name in ("_offer_owner_message", "_withdraw_owner_approval", "_tell_owner"):
+        setattr(runner, name, getattr(Busy, name).__get__(runner))
+
+
 class _FakeGateway(GatewayInboundMixin):
     def __init__(self, *, intake_config: oai.OwnerIntakeConfig, pending_store: oai.PendingRequestStore):
         self._owner_approval_config = intake_config
@@ -512,6 +521,14 @@ class _FakeGateway(GatewayInboundMixin):
 
     def _peek_session_state(self, _key: str):
         return None
+
+    def _is_session_running(self, _key: str) -> bool:
+        return False
+
+    _offer_owner_message = GatewayBusySessionMixin._offer_owner_message
+    _withdraw_owner_approval = GatewayBusySessionMixin._withdraw_owner_approval
+    _tell_owner = GatewayBusySessionMixin._tell_owner
+    _OWNER_CHECK_WAIT_S = GatewayBusySessionMixin._OWNER_CHECK_WAIT_S
 
 
 def _make_gateway_event(raw_message: Any, *, text: str = "yes, restart it", internal: bool = False) -> tuple[MessageEvent, SessionSource]:
@@ -987,7 +1004,7 @@ def test_hook_requires_issue_id_and_never_uses_session_key_target(monkeypatch):
     assert store.list_pending() == []
     r._render_approval_sync(dict(_DATA))
     (req,) = store.list_pending()
-    assert req.target == "hermes-exec" and "sk" not in req.target
+    assert req.target == "JOSA-9" and "sk" not in req.target
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -1065,6 +1082,7 @@ def test_unlinked_affirmative_never_reaches_legacy_approval_while_owner_request_
         _handle_deny_command=approve, _hm_owner_approval_reply=no_intake, _delivery_adapter_for=lambda s: None,
     )
     runner._owner_intake_pending = lambda source: Busy._owner_intake_pending(runner, source)
+    _bind_owner_checks(runner)
     monkeypatch.setattr(ta, "has_blocking_approval", lambda key: True)
     event = SimpleNamespace(allow_gateway_control=True, text=text,
                             source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id=OWNER_ID))
@@ -1096,3 +1114,712 @@ def test_only_real_identification_names_a_request(text, target, step, hard, expe
         question="Restart test service X?", asked_by="hermes-local", issue_id="JOSA-9", hard_line=hard,
     )
     assert oai._names_request(text, req) is expected
+
+
+# ---------------------------------------------------------------------------
+# 8. EF-owned-072: the ask names its task and exact command, and a direct reply is signed for that and nothing else
+# ---------------------------------------------------------------------------
+
+
+class _RecordingAdapter(_ButtonAdapter):
+    def __init__(self):
+        super().__init__(_SendResult(True, "555"))
+        self.asked = []
+
+    async def send_exec_approval(self, **kw):
+        self.asked.append(kw["description"])
+        return self._result
+
+
+def _ask(monkeypatch, env, **data):
+    """Send one ask through the gateway's own send path; returns (what was shown, the pending store)."""
+    store = oai.PendingRequestStore()
+    adapter = _RecordingAdapter()
+    r, _ = _runner(adapter, monkeypatch, store)
+    import tools.approval as ta
+    monkeypatch.setattr(ta, "list_gateway_approvals", lambda sk: [{**_DATA, **data}])
+    r._render_approval_sync({**_DATA, **data})
+    return adapter.asked[0], store
+
+
+def _answer(env, store, text, *, message_id, reply_to="555"):
+    now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)
+    update = _tg_update(text=text, message_id=message_id, date=int(now.timestamp()) - 5,
+                        reply_to_message={"message_id": int(reply_to)} if reply_to else None)
+    return oai.handle_chat_update(update, store, config=env.make_config(), http_post=env.http_post, now=now), now
+
+
+@requires_ai_rules
+def test_direct_reply_signs_the_task_and_exact_command(intake_env, monkeypatch):
+    import hashlib
+    command = "systemctl restart made-up-service"
+    shown, store = _ask(monkeypatch, intake_env, command=command, description="service restart")
+    step = "cmd:" + hashlib.sha256(command.encode()).hexdigest()
+    assert "JOSA-9" in shown and step[:16] in shown
+    out, now = _answer(intake_env, store, "yes", message_id=61)
+    assert out.status == "accepted" and out.record["scope"] == {"targets": ["JOSA-9"], "steps": [step]}
+    ar = oai.load_channel_approval(AI_RULES_DIR).ar
+    check = lambda req: ar.verify(out.record, req, public_keys=intake_env.public_keys, agent="hermes-cloud", now=now)
+    assert check({"target": "JOSA-9", "step": step})["ok"]
+    for other in ({"target": "JOSA-10", "step": step}, {"target": "JOSA-9", "step": oai.command_step(command + " --now")}):
+        with pytest.raises(ar.Refused):
+            check(other)
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("data", [{"risk": "hard_line"}, {"risk": "hard_line", "hard_line": "unrecoverable-delete"}, {}])
+def test_hard_line_takes_words_naming_the_command_and_nothing_vaguer(intake_env, monkeypatch, data):
+    _, store = _ask(monkeypatch, intake_env, command="made-up-tool delete bucket photos-old", description="permanent removal", **data)
+    for n, vague in enumerate(("yes", "yes JOSA-9", "yes, approve the hermes exec approval", "yes delete", "yes, go ahead please")):
+        out, _ = _answer(intake_env, store, vague, message_id=70 + n)
+        assert (out.status, out.code) == ("declined", "hard-line-needs-explicit-words"), vague
+    out, _ = _answer(intake_env, store, "yes, delete the bucket photos-old", message_id=80)
+    assert out.status == "accepted" and out.record["risk"] == "hard_line"
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("reply", [
+    "yes, delete the bucket photos-old", "yes, delete bucket photos-old and photos-new", "yes, delete the bucket photos",
+    "yes, delete everything apart from the bucket photos-new", "yes, delete the bucket photos-new tomorrow",
+    "yes, don't delete the bucket photos-new", "yes, permanent removal", "yes, bucket photos-new delete",
+    "yes, made-up-tool delete bucket photos-old", "yes, made-up-tool delete bucket photos-new-2",
+    "yes, made-up-tool delete bucket photos-new and photos-old", "made-up-tool delete bucket photos-new", "no, made-up-tool delete bucket photos-new",
+])
+def test_hard_line_yes_naming_something_else_is_refused(intake_env, monkeypatch, reply):
+    _, store = _ask(monkeypatch, intake_env, command="made-up-tool delete bucket photos-new", description="permanent removal", risk="hard_line")
+    out, _ = _answer(intake_env, store, reply, message_id=81)
+    assert out.status == "declined" and _read_store(intake_env.store_path) == []
+    assert "\nyes, made-up-tool delete bucket photos-new\n" in out.reply_text or "Not approved" in out.reply_text and ("no" in reply or "don't" in reply)
+    out, _ = _answer(intake_env, store, "yes, delete the bucket photos-new", message_id=82)
+    assert out.status == "accepted" and out.record["words"] == "yes, delete the bucket photos-new"
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("reply", ["yes", "yes please", "Ok", "go ahead", "Go ahead.", "run it", "Run it please", "yes, run it"])
+def test_plain_direct_yes_is_enough_for_an_ordinary_command_only(intake_env, monkeypatch, reply):
+    _, store = _ask(monkeypatch, intake_env, command="systemctl restart made-up-service", description="service restart")
+    out, _ = _answer(intake_env, store, reply, message_id=90)
+    assert out.status == "accepted" and out.record["words"] == reply
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("reply", ["yes", "yes please", "ok", "go ahead", "run it", "yes, run it"])
+def test_plain_yes_is_never_enough_for_a_hard_line(intake_env, monkeypatch, reply):
+    _, store = _ask(monkeypatch, intake_env, command="made-up-tool delete bucket photos-old", description="permanent removal", risk="hard_line")
+    out, _ = _answer(intake_env, store, reply, message_id=91)
+    assert out.status == "declined" and _read_store(intake_env.store_path) == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("reply", ["yes, restart it", "run it later", "run it?", "don't run it", "run it tomorrow", "run it on other-service"])
+def test_refused_ordinary_reply_shows_words_that_then_work(intake_env, monkeypatch, reply):
+    _, store = _ask(monkeypatch, intake_env, command="systemctl restart made-up-service", description="service restart")
+    out, _ = _answer(intake_env, store, reply, message_id=92)
+    assert out.status == "declined" and _read_store(intake_env.store_path) == []
+    if reply == "yes, restart it":
+        shown = [line for line in out.reply_text.splitlines() if line.lower().startswith("yes")]
+        assert shown, out.reply_text
+        out, _ = _answer(intake_env, store, shown[0], message_id=93)
+        assert out.status == "accepted"
+
+
+@requires_ai_rules
+def test_ordinary_yes_naming_another_thing_is_refused(intake_env, monkeypatch):
+    _, store = _ask(monkeypatch, intake_env, command="systemctl restart made-up-service", description="service restart")
+    out, _ = _answer(intake_env, store, "yes, restart other-service", message_id=83)
+    assert (out.status, out.code) == ("declined", "target-mismatch")
+    out, _ = _answer(intake_env, store, "yes, restart made-up-service", message_id=84)
+    assert out.status == "accepted" and out.record["risk"] == "low"
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("command,reply", [
+    ("rm -rf /srv/old", "yes, rm -rf /srv/old"),
+    ("rm -rf /srv/old", "Yes approve: `rm -rf /srv/old`."),
+    ('made-up-tool --force "old thing"', "yes, made-up-tool \u2014force \u201cold thing\u201d"),  # as a phone types it
+    ("made-up-tool stop --no-wait", "yes, made-up-tool stop --no-wait"),
+    ("made-up-tool rotate widgets", "yes, made-up-tool rotate widgets"),
+])
+def test_hard_line_takes_the_exact_command(intake_env, monkeypatch, command, reply):
+    _, store = _ask(monkeypatch, intake_env, command=command, description="note: delete in root path", risk="hard_line")
+    out, _ = _answer(intake_env, store, reply, message_id=85)
+    assert (out.status, out.code) == ("accepted", "ok")
+    assert (out.record["risk"], out.record["words"]) == ("hard_line", reply)
+    assert out.record["scope"] == {"targets": ["JOSA-9"], "steps": [oai.command_step(command)]}
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("reply", ["yes", "yes, delete it", "yes, delete in root path", "yes, rm -rf /srv/older", "yes, rm -rf /srv", "yes, rm -rf /srv/old/keep", "yes, rm -rf /srv/OLD"])
+def test_forced_delete_is_a_hard_line_even_when_nobody_marked_it(intake_env, monkeypatch, reply):
+    _, store = _ask(monkeypatch, intake_env, command="rm -rf /srv/old", description="delete in root path")
+    out, _ = _answer(intake_env, store, reply, message_id=86)
+    assert out.status == "declined"
+
+
+@requires_ai_rules
+def test_typing_the_command_passes_none_of_the_other_checks(intake_env, monkeypatch):
+    _, store = _ask(monkeypatch, intake_env, command="rm -rf /srv/old", description="delete in root path", risk="hard_line")
+    out, _ = _answer(intake_env, store, "yes, rm -rf /srv/old", message_id=87, reply_to="554")
+    assert out is None or out.status == "declined"
+    other = _tg_update(text="yes, rm -rf /srv/old", message_id=88, from_id="1000009", date=int(dt.datetime.now(dt.timezone.utc).timestamp()) + 5,
+                       reply_to_message={"message_id": 555})
+    out = oai.handle_chat_update(other, store, config=intake_env.make_config(), http_post=intake_env.http_post,
+                                 now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=10))
+    assert out is None or out.status == "declined"
+    _, store = _ask(monkeypatch, intake_env, command="made-up-tool resume agent", description="x", risk="hard_line")
+    out, _ = _answer(intake_env, store, "yes, made-up-tool resume agent", message_id=89)
+    assert (out.status, out.code) == ("declined", "estop-josh-only")
+
+
+@requires_ai_rules
+def test_hard_line_of_no_known_kind_needs_the_command(intake_env, monkeypatch):
+    _, store = _ask(monkeypatch, intake_env, command="made-up-tool rotate widgets", description="widgets", risk="hard_line")
+    out, _ = _answer(intake_env, store, "yes, rotate the widgets with made up tool", message_id=90)
+    assert (out.status, out.code) == ("declined", "hard-line-needs-explicit-words")
+    _, store = _ask(monkeypatch, intake_env, command="made-up-tool rotate widgets", description="widgets", risk="hard_line", step="rotate-widgets")
+    out, _ = _answer(intake_env, store, "yes, rotate the widgets", message_id=91)
+    assert (out.status, out.code) == ("declined", "unknown-hard-line")
+
+
+@requires_ai_rules
+def test_ask_again_says_which_message_to_reply_to(intake_env, monkeypatch):
+    _, store = _ask(monkeypatch, intake_env, command="made-up-tool delete bucket photos-old", description="permanent removal")
+    out, _ = _answer(intake_env, store, "yes", message_id=95)
+    assert "JOSA-9 itself, not to this message" in out.reply_text and "photos-old" in out.reply_text
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("command,partial,whole", [
+    ("made-up-tool delete bucket photos-old photos-new", ["yes, delete photos-new", "yes, delete bucket photos-old", "yes, delete bucket photos-new photos-old"],
+     "yes, delete the bucket photos-old and photos-new"),
+    ("made-up-tool delete bucket photos photos", ["yes, delete bucket photos"], None),
+    ("made-up-tool delete bucket photos --all-versions", ["yes, delete bucket photos"], None),
+    ("made-up-tool delete bucket .", ["yes, delete bucket"], None),
+    ("made-up-tool delete bucket photos*", ["yes, delete bucket photos"], None),
+    ("made-up-tool delete bucket photos-old\nmade-up-tool delete bucket photos-new", ["yes, delete bucket photos-old", "yes, made-up-tool delete bucket photos-new"], None),
+    ("rm -rf /srv/a && rm -rf /srv/b", ["yes, rm -rf /srv/a", "yes, rm -rf /srv/b", "yes, rm -rf /srv/a and /srv/b"], None),
+    ("rm -rf /srv/a; made-up-tool stop", ["yes, rm -rf /srv/a", "yes, made-up-tool stop"], None),
+    ("rm -rf /srv/a /srv/b", ["yes, rm -rf /srv/a", "yes, rm -rf /srv/b", "yes, delete /srv/a /srv/b"], "yes, rm -rf /srv/a and /srv/b"),
+])
+def test_hard_line_yes_must_name_every_part(intake_env, monkeypatch, command, partial, whole):
+    _, store = _ask(monkeypatch, intake_env, command=command, description="delete in root path", risk="hard_line")
+    for n, reply in enumerate(partial):
+        out, _ = _answer(intake_env, store, reply, message_id=100 + n)
+        assert out.status == "declined", reply
+    assert _read_store(intake_env.store_path) == []
+    out, _ = _answer(intake_env, store, whole or f"yes, {command}", message_id=110)
+    assert (out.status, out.record["scope"]["steps"]) == ("accepted", [oai.command_step(command)])
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("command,reply,taken", [
+    ("rm -f main", "yes, rm -f main.go", False),
+    ("rm -f main", "yes, rm -f main:y", False),
+    ("rm -f main", "yes, rm -f main,a", False),
+    ("rm -rf /srv/old", "yes, rm -rf /srv/old.go", False),
+    ("rm -rf /srv/old", "yes, rm -rf /srv/old.a", False),
+    ("rm -rf /srv/old", "yes, sudo.rm -rf /srv/old", False),
+    ("rm -f main", "yes, rm -f main.", True),
+    ("rm -f main", "yes, rm -f main, thanks!", True),
+    ("rm -f main", 'yes: "rm -f main".', True),
+])
+def test_typed_command_ends_where_the_command_ends(intake_env, monkeypatch, command, reply, taken):
+    _, store = _ask(monkeypatch, intake_env, command=command, description="delete")
+    out, _ = _answer(intake_env, store, reply, message_id=120)
+    assert (out.status == "accepted") is taken
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("command,hard", [
+    ("docker run --rm -it made-up-image", False), ("made-up-tool --rm --name x", False), ("made-up-tool confirm -v", False),
+    ("rm /srv/old -rf", True), ("sudo rm /srv/old -r -f", True), ("/bin/rm -rf /srv/old", True), ("ls; rm /srv/old --recursive", True),
+])
+def test_which_commands_count_as_a_delete(intake_env, monkeypatch, command, hard):
+    _, store = _ask(monkeypatch, intake_env, command=command, description="made-up step")
+    out, _ = _answer(intake_env, store, "yes", message_id=130)
+    assert out.status == ("declined" if hard else "accepted")
+    if not hard:
+        assert out.record["risk"] == "low"
+
+
+def test_ask_is_unchanged_when_the_intake_is_off_or_has_no_task(monkeypatch):
+    for enabled, data in ((False, _DATA), (True, {k: v for k, v in _DATA.items() if k != "issue_id"})):
+        adapter = _RecordingAdapter()
+        r, _ = _runner(adapter, monkeypatch, oai.PendingRequestStore(), enabled=enabled)
+        r._render_approval_sync(dict(data))
+        assert adapter.asked == ["d"]
+
+
+# ---------------------------------------------------------------------------
+# 9. A refusal shows words that really work
+# ---------------------------------------------------------------------------
+
+_COMMANDS = [
+    "rm -rf /srv/old", 'rm -rf "/srv/old thing"', "rm -rf '/srv/it'\\''s old'", "rm -rf /srv/a && rm -rf /srv/b; echo done",
+    "rm -rf /srv/{a,b}/*.bak ~/x[1]", "rm -f a_b_c *d* __e__ ~~f~~ ||g||", "rm -rf /srv/caf\u00e9/\u65e5\u672c\u8a9e/\U0001f4c1",
+    "rm -rf C:\\old\\new\\`tick`", "echo ```x``` && rm -rf /srv/y", "rm -rf /srv/a\nrm -rf /srv/b\n", "rm  -rf   /srv/two  spaces",
+    "rm -rf /srv/what?", "rm -rf /srv/no-not-stop --no-wait", "rm -rf # Title [x](https://example.invalid/a_b)", "rm -f a | tee b | cat",
+    "rm -rf /srv/\u201ccurly\u201d\u2014dash", "rm -rf $HOME/.cache <a >b", "yes | rm -r -i yes", "rm -f https://github.com/made/up/pull/12",
+    "made-up-tool delete bucket photos-old --all-versions", "rm -f " + " ".join(f"/srv/data/file-{n:04}" for n in range(130)),
+    "rm -rf /srv/" + "\U0001f4c1" * 1500, "made-up-tool drop table josh said ok", "rm -f main.",
+]
+
+
+def _shown_words(reply_text):
+    """What Telegram displays in the reply's code block, after the adapter's own formatting."""
+    import re
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+    sent = TelegramAdapter.format_message(TelegramAdapter.__new__(TelegramAdapter), reply_text)
+    assert len(sent.encode("utf-16-le")) // 2 <= TelegramAdapter.MAX_MESSAGE_LENGTH
+    block = re.search(r"```\n(.*)\n```", sent, re.S)
+    return re.sub(r"\\([\\`])", r"\1", block.group(1)) if block else None
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("n", range(len(_COMMANDS)))
+def test_words_shown_after_a_refusal_are_accepted(intake_env, monkeypatch, n):
+    command = _COMMANDS[n]
+    _, store = _ask(monkeypatch, intake_env, command=command, description="delete: for good", risk="hard_line")
+    (req,) = store.list_pending()
+    refused, _ = _answer(intake_env, store, "yes", message_id=200)
+    assert (refused.status, refused.code) == ("declined", "hard-line-needs-explicit-words")
+    words = _shown_words(refused.reply_text)
+    assert words == "yes, " + " ".join(req.question.partition(": ")[2].split())
+    out, _ = _answer(intake_env, store, words, message_id=201)
+    assert out.status == "accepted" and out.record["scope"]["steps"] == [oai.command_step(command)]
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("command", ["rm -rf /srv/" + "a" * 4000, "made-up-tool resume agent --force", "rm -f " + "\\" * 1800])
+def test_refusal_says_plainly_when_no_words_would_work(intake_env, monkeypatch, command):
+    _, store = _ask(monkeypatch, intake_env, command=command, description="delete", risk="hard_line")
+    out, _ = _answer(intake_env, store, "yes", message_id=202)
+    assert out.status == "declined" and _shown_words(out.reply_text) is None
+    assert "No typed reply can approve" in out.reply_text or "cannot be approved" in out.reply_text
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("target,step,question,hard", [
+    ("photos-old", "delete", "Delete the bucket photos-old?", "unrecoverable-delete"),
+    ("wa-health-mail", "send-reply", "Send the WA Health reply?", "wa-health-send"),
+    ("BigSimmo/x#12", "merge", "Merge it?", "secrets"), ("test-service-x", "restart", "Restart it?", "new-spend"),
+    ("prod-db", "exec-approval", "Drop prod-db?", "unrecoverable-delete"), ("photos-old", "delete", "?", "made-up-kind"),
+])
+def test_words_shown_for_other_hard_lines(intake_env, target, step, question, hard):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(_pending(target=target, step=step, question=question, hard_line=hard))
+    say = lambda text, mid: oai.handle_chat_update(
+        _tg_update(text=text, message_id=mid, reply_to_message={"message_id": 40}), store,
+        config=intake_env.make_config(), http_post=intake_env.http_post, now=NOW)
+    refused = say("yes", 203)
+    assert refused.status == "declined"
+    words = _shown_words(refused.reply_text)
+    if step == "exec-approval" or hard == "made-up-kind":
+        assert words is None and "No typed reply can approve" in refused.reply_text
+    else:
+        assert say(words, 204).status == "accepted", words
+
+
+# ---------------------------------------------------------------------------
+# 10. Taking back a yes
+# ---------------------------------------------------------------------------
+
+
+def _approved(env, *targets, restart=False, http_post=None, **pending):
+    """One recorded yes per target, asked in messages 40, 41... and answered in 50, 51...; returns (say, store)."""
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+
+    def say(text, message_id, reply_to=None, now=NOW, **kw):
+        if reply_to is not None:
+            kw["reply_to_message"] = {"message_id": reply_to} if isinstance(reply_to, int) else {"message_id": 999, "text": reply_to}
+        return oai.handle_chat_update(_tg_update(text=text, message_id=message_id, **kw), box[0],
+                                      config=env.make_config(), http_post=http_post or env.http_post, now=now)
+
+    box = [store]
+    for n, target in enumerate(targets or ("test-service-x",)):
+        store.register(_pending(request_id=f"req-{n}", target=target, question=f"Restart {target}?", ask_message_id=str(40 + n), **pending))
+        assert say("yes", 50 + n, 40 + n).status in ("accepted", "delivery_failed")
+    if restart:
+        box[0] = oai.PendingRequestStore(clock=lambda: NOW)
+    env.posts.clear()
+    return say, box[0]
+
+
+def _live(env):
+    """What a reader of Hermes's record file can still use: the records the shared check accepts."""
+    ar = oai.load_channel_approval(AI_RULES_DIR).ar
+    usable = []
+    for rec in _read_store(env.store_path):
+        try:
+            ar.verify(rec, {"target": rec["scope"]["targets"][0], "step": rec["scope"]["steps"][0]},
+                      public_keys=env.public_keys, agent="hermes-cloud", now=NOW)
+            usable.append(rec["scope"]["targets"][0])
+        except ar.Refused:
+            pass
+    return usable
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("text", [
+    "no", "No.", "stop", "STOP!", "cancel", "cancel that", "please cancel it", "wait", "hold on", "actually no", "don\u2019t", "don't do it",
+    "never mind", "changed my mind", "I take it back", "undo", "ok stop", "yes, cancel that approval", "\U0001f44e", "no thanks",
+    "cancel test-service-x", "don't restart test-service-x", "cancel all", "can you cancel that approval please",
+    "do not run that", "let's not do that", "no. I said no!", "deny",
+])
+def test_a_clear_no_cancels_the_recorded_yes(intake_env, text):
+    say, _ = _approved(intake_env)
+    assert _live(intake_env) == ["test-service-x"]
+    out = say(text, 60)
+    assert out.status == "withdrawn" and _live(intake_env) == []
+    # Both copies had gone out, so it never says simply "cancelled".
+    assert "Hermes's own copy" in out.reply_text and "went to hub and paperclip, and I can't recall that" in out.reply_text
+    assert "until 19:30 AWST" in out.reply_text and "left a note on the task" in out.reply_text
+    (note,) = intake_env.posts
+    assert note["url"].endswith("/issues/JOSA-9999/comments") and oai.OWNER_APPROVAL_V2_MARKER not in note["json"]["body"]
+    assert "approves nothing" in note["json"]["body"]
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("text", [
+    "thanks", "thank you!", "\U0001f44d", "yes", "yes please", "ok", "no worries", "no problem, thanks", "don't worry", "why not?", "cancel that?",
+    "no need to ask me again", "should I cancel it?", "not sure what you mean by that", "don't forget the milk", "stop the music in the lounge",
+    "no, that's all for today, great work", "don't cancel it", "he said \"no\" to that", "cancel my dentist appointment", "what is the weather",
+])
+def test_anything_else_cancels_nothing_and_goes_on(intake_env, text):
+    say, _ = _approved(intake_env)
+    assert say(text, 60) is None
+    assert _live(intake_env) == ["test-service-x"] and intake_env.posts == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("how", ["ask", "yes", "confirmation"])
+def test_cancel_after_a_restart_by_replying(intake_env, how):
+    say, _ = _approved(intake_env, "svc-a", "svc-b", restart=True)
+    rec = _read_store(intake_env.store_path)[1]
+    out = say("not this one after all", 60, {"ask": 41, "yes": 51, "confirmation": f"Approval recorded ({rec['id']}) for svc-b / restart."}[how])
+    if how == "ask":   # Hermes no longer knows that message, so it asks nothing and cancels nothing on a guess
+        assert out is None and _live(intake_env) == ["svc-a", "svc-b"]
+        out = say("cancel svc-b", 61)
+    assert out.status == "withdrawn" and _live(intake_env) == ["svc-a"]
+    assert "could not leave a note" in out.reply_text
+
+
+@requires_ai_rules
+def test_several_live_approvals_ask_which(intake_env):
+    say, _ = _approved(intake_env, "svc-a", "svc-b", "svc-c")
+    out = say("cancel that", 60)
+    assert out.code == "which-approval" and out.reply_text.startswith("Nothing is cancelled yet")
+    assert all(t in out.reply_text for t in ("svc-a", "svc-b", "svc-c")) and len(_live(intake_env)) == 3
+    assert say("cancel svc-b", 61).status == "withdrawn" and _live(intake_env) == ["svc-a", "svc-c"]
+    assert say("cancel svc-z", 62).code == "which-approval" and _live(intake_env) == ["svc-a", "svc-c"]
+    code = _read_store(intake_env.store_path)[0]["id"]
+    assert say(f"cancel approval {code}", 63).status == "withdrawn" and _live(intake_env) == ["svc-c"]
+
+
+@requires_ai_rules
+def test_cancel_all_cancels_every_one(intake_env):
+    say, _ = _approved(intake_env, "svc-a", "svc-b")
+    out = say("cancel all approvals", 60)
+    assert out.status == "withdrawn" and "svc-a" in out.reply_text and "svc-b" in out.reply_text and _live(intake_env) == []
+
+
+@requires_ai_rules
+def test_two_commands_of_one_task_are_told_apart(intake_env):
+    steps = {c: oai.command_step(c) for c in ("made-up-tool start a", "made-up-tool start b")}
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    kw = dict(config=intake_env.make_config(), http_post=intake_env.http_post, now=NOW)
+    for n, (command, step) in enumerate(steps.items()):
+        store.register(_pending(request_id=f"r{n}", target="JOSA-9", step=step, question=f"start: {command}", ask_message_id=str(40 + n)))
+        assert oai.handle_chat_update(_tg_update(text="yes", message_id=50 + n, reply_to_message={"message_id": 40 + n}), store, **kw).status == "accepted"
+    assert oai.handle_chat_update(_tg_update(text="cancel JOSA-9", message_id=60), store, **kw).code == "which-approval"
+    assert oai.handle_chat_update(_tg_update(text="cancel made-up-tool start b", message_id=61), store, **kw).status == "withdrawn"
+    assert [r["scope"]["steps"][0] for r in _read_store(intake_env.store_path) if r.get("sig")] == [steps["made-up-tool start a"]]
+
+
+@requires_ai_rules
+def test_no_to_a_waiting_request_leaves_the_other_approval_alone(intake_env):
+    say, store = _approved(intake_env, "svc-a")
+    store.register(_pending(request_id="req-w", target="svc-w", question="Restart svc-w?", ask_message_id="45"))
+    assert say("no", 60, 45).status == "declined" and _live(intake_env) == ["svc-a"]
+    assert say("no", 61).code == "which-approval" and _live(intake_env) == ["svc-a"]
+
+
+@requires_ai_rules
+def test_an_older_yes_after_a_no_is_refused(intake_env):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(_pending())
+    say = lambda text, mid: oai.handle_chat_update(
+        _tg_update(text=text, message_id=mid, reply_to_message={"message_id": 40}), store,
+        config=intake_env.make_config(), http_post=intake_env.http_post, now=NOW)
+    no = say("no", 52)
+    assert no.status == "declined" and no.reply_text.startswith("Not approved")
+    late = say("yes", 51)
+    assert (late.status, late.code) == ("declined", "withdrawn") and _read_store(intake_env.store_path) == []
+    assert say("yes", 53).status == "accepted"
+    assert say("no", 49) is None and _live(intake_env) == ["test-service-x"]   # a no from before the yes, delivered late
+
+
+@requires_ai_rules
+def test_a_cancelled_yes_cannot_be_used_again(intake_env):
+    say, store = _approved(intake_env)
+    assert say("cancel that", 60).status == "withdrawn"
+    for restarted in (store, oai.PendingRequestStore(clock=lambda: NOW)):   # the same request offered again
+        restarted.register(_pending(request_id="req-0", question="Restart test-service-x?"))
+        for mid in (50, 61):
+            out = oai.handle_chat_update(_tg_update(text="yes", message_id=mid, reply_to_message={"message_id": 40}), restarted,
+                                         config=intake_env.make_config(), http_post=intake_env.http_post, now=NOW)
+            assert (out.status, out.code) == ("declined", "withdrawn") and "No typed reply" in out.reply_text
+    store.clear("req-0")
+    assert _live(intake_env) == [] and say("cancel that", 62) is None
+    assert say("cancel that", 63, 50).code == "already-withdrawn"
+
+
+@requires_ai_rules
+def test_undelivered_yes_is_not_resent_after_a_cancel(intake_env):
+    def down(*_a):
+        raise OSError("http-503")
+
+    say, _ = _approved(intake_env, http_post=down)
+    out = say("stop", 60)
+    assert out.status == "withdrawn" and "No copy was confirmed as delivered" in out.reply_text
+    assert "could not leave a note" in out.reply_text
+    assert say("yes", 50, 40) is None and _live(intake_env) == []
+
+
+@requires_ai_rules
+def test_command_already_answered_in_hermes_is_said(intake_env):
+    say, store = _approved(intake_env)
+    store.settle("req-0", answered=True)
+    assert "may already have run" in say("cancel that", 60).reply_text
+
+
+@requires_ai_rules
+def test_expired_yes_is_not_called_cancelled(intake_env):
+    say, _ = _approved(intake_env)
+    later = NOW + dt.timedelta(hours=2)
+    assert say("cancel that", 60, now=later) is None
+    out = say("cancel that", 61, 50, now=later)
+    assert out.code == "already-expired" and "Nothing to cancel" in out.reply_text
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("text,cancels", [("no", True), ("yes, but after lunch", True), ("yes, restart other-service", True), ("yes please", False), ("yes?", True)])
+def test_editing_the_yes(intake_env, text, cancels):
+    say, _ = _approved(intake_env)
+    out = say(text, 50, 40, envelope_key="edited_message", edit_date=SENT_EPOCH + 5)
+    assert (_live(intake_env) == []) is cancels and (out is not None and out.status == "withdrawn") is cancels
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("kw", [
+    {"from_id": int(STRANGER_ID)}, {"forward_origin": {"type": "user"}}, {"via_bot": {"id": 1}}, {"from_is_bot": True},
+    {"chat_id": int(GROUP_CHAT_ID), "chat_type": "group"}, {"chat_id": int(STRANGER_ID), "from_id": int(STRANGER_ID)},
+])
+def test_only_the_owner_in_his_own_chat_can_cancel(intake_env, kw):
+    say, _ = _approved(intake_env)
+    assert say("cancel that", 60, **kw) is None and _live(intake_env) == ["test-service-x"]
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("step,text,code", [("stop", "stop it", "which-approval"), ("stop", "yes, stop it", None),
+                                            ("stop", "cancel approval", "withdrawn"), ("stop", "no", "withdrawn"), ("stop", "stop the approval", "withdrawn")])
+def test_stop_about_a_stop_request_is_asked_about(intake_env, step, text, code):
+    say, _ = _approved(intake_env, step=step)
+    out = say(text, 60)
+    assert (out and out.code) == code
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("how", ["damaged", "unreadable", "read-only", "no-rules"])
+def test_failed_check_records_nothing_and_lets_chat_through(intake_env, monkeypatch, how):
+    say, store = _approved(intake_env)
+    store.register(_pending(request_id="req-w", target="svc-w", question="Restart svc-w?", ask_message_id="45"))
+    before = intake_env.store_path.read_bytes()
+    if how == "damaged":
+        intake_env.store_path.write_bytes(before + b"{oops\n")
+    elif how == "unreadable":
+        intake_env.store_path.unlink()
+        intake_env.store_path.mkdir()
+    elif how == "read-only":
+        monkeypatch.setattr(oai.os, "replace", lambda *_a: (_ for _ in ()).throw(PermissionError(13, "refused")))
+    else:
+        monkeypatch.setattr(oai, "load_channel_approval", lambda _p: (_ for _ in ()).throw(oai.IntakeUnavailable("ai-rules-missing")))
+    out = say("cancel test-service-x", 60)
+    assert out.code == "withdrawal-failed" and "Nothing was cancelled" in out.reply_text and "still live" in out.reply_text
+    for n, text in enumerate(("don't forget the milk", "thanks", "not sure what you mean by that", "hello")):
+        assert say(text, 70 + n) is None, text
+    if how != "read-only":
+        yes = say("yes", 80, 45)
+        assert yes.status in ("declined", "unavailable") and yes.record is None and intake_env.posts == []
+    assert not list(intake_env.tmp_path.glob("*.tmp"))
+
+
+@requires_ai_rules
+def test_busy_chat_cancels_once_and_the_message_still_reaches_the_agent(intake_env, monkeypatch):
+    import asyncio
+    import tools.approval as ta
+    from gateway.run_busy import GatewayBusySessionMixin as Busy
+
+    _, store = _approved(intake_env)
+    said = []
+
+    async def reply(event, adapter, content, **_kw):
+        said.append(content)
+
+    runner = SimpleNamespace(_owner_approval_config=intake_env.make_config(), _owner_approval_pending_store=store,
+                             _owner_approval_now=lambda: NOW, _owner_approval_http_post=intake_env.http_post,
+                             _delivery_adapter_for=lambda s: object(), _send_busy_reply=reply)
+    _bind_owner_checks(runner)
+    monkeypatch.setattr(ta, "has_blocking_approval", lambda key: False)
+    event = SimpleNamespace(allow_gateway_control=True, text="stop", raw_message=_tg_update(text="stop", message_id=60),
+                            source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id=OWNER_ID))
+    for _ in range(2):
+        assert asyncio.run(Busy._route_plaintext_approval_while_busy(runner, event, "sk")) is False
+    assert len(said) == 1 and _live(intake_env) == []
+
+
+@pytest.mark.asyncio
+@requires_ai_rules
+async def test_gateway_tells_the_owner_what_was_cancelled(intake_env):
+    _, store = _approved(intake_env)
+    gw = _FakeGateway(intake_config=intake_env.make_config(), pending_store=store)
+    gw._owner_approval_http_post = intake_env.http_post
+    gw._owner_approval_now = lambda: NOW
+    event, source = _make_gateway_event(_tg_update(text="cancel that", message_id=60))
+    assert "is cancelled" in await gw._hm_pending_reply_intercepts(event, source, "k")
+    event, source = _make_gateway_event(_tg_update(text="thanks", message_id=61))
+    assert await gw._hm_pending_reply_intercepts(event, source, "k") is None
+
+
+# ---------------------------------------------------------------------------
+# 10. A "stop" always gets through, a pause blocks no withdrawal and signs nothing, and a failed delivery can be retried
+# ---------------------------------------------------------------------------
+
+
+@requires_ai_rules
+def test_a_fault_is_told_once_in_ordinary_chat_and_each_time_while_a_yes_may_be_live(intake_env):
+    say, store = _approved(intake_env)
+    good = intake_env.store_path.read_bytes()
+    intake_env.store_path.write_bytes(good + b"{oops\n")
+    assert [say("no", n).code for n in (60, 61)] == ["withdrawal-failed"] * 2
+    assert say("no", 61) is None   # the same message, offered again
+    later = oai.PendingRequestStore(clock=lambda: NOW)   # restarted: nothing known to be live
+
+    def chat(text, message_id):
+        return oai.handle_chat_update(_tg_update(text=text, message_id=message_id), later, config=intake_env.make_config(), now=NOW)
+
+    assert chat("no", 62).code == "withdrawal-failed"
+    assert chat("no", 63) is None and chat("cancel", 64) is None
+    intake_env.store_path.write_bytes(good)
+    assert chat("cancel that", 65).status == "withdrawn"
+
+
+@requires_ai_rules
+def test_unreadable_receipts_do_not_hide_that_it_was_cancelled(intake_env):
+    say, _ = _approved(intake_env)
+    receipts = Path(str(intake_env.store_path) + ".delivered")
+    receipts.unlink()
+    receipts.mkdir()
+    out = say("cancel that", 60)
+    assert out.status == "withdrawn" and "can't list" in out.reply_text and _live(intake_env) == []
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("text", ["no", "stop", "cancel that", "no thanks"])
+def test_an_answer_to_another_message_cancels_nothing(intake_env, text):
+    say, store = _approved(intake_env)
+    assert say(text, 60, "Shall I also tidy the notes?") is None
+    assert _live(intake_env) == ["test-service-x"]
+    assert say("cancel test-service-x", 61, "Shall I also tidy the notes?").status == "withdrawn"
+    store.register(_pending(request_id="req-w", target="svc-w", question="Restart svc-w?", ask_message_id="45"))
+    assert say(text, 62, "Shall I also tidy the notes?") is None
+    assert say("yes", 63, 45).status == "accepted"
+
+
+@requires_ai_rules
+def test_every_message_in_a_topic_is_not_a_reply(intake_env):
+    _, store = _approved(intake_env)
+    raw = _tg_update(text="cancel that", message_id=60, reply_to_message={"message_id": 7})
+    raw["message"].update(is_topic_message=True, message_thread_id=7)
+    assert oai.handle_chat_update(raw, store, config=intake_env.make_config(), http_post=intake_env.http_post, now=NOW).status == "withdrawn"
+
+
+@requires_ai_rules
+def test_answering_the_list_of_live_approvals_cancels_the_one_he_names(intake_env):
+    say, _ = _approved(intake_env, "svc-a", "svc-b")
+    asked = say("cancel that", 60)
+    assert asked.code == "which-approval"
+    second = _read_store(intake_env.store_path)[1]["id"]
+    assert say(f"cancel approval {second}", 61, asked.reply_text).status == "withdrawn"
+    assert _live(intake_env) == ["svc-a"]
+
+
+def _failing(env, *down):
+    def post(url, headers, body, timeout):
+        if any(url.startswith(d) for d in down):
+            raise OSError("made-up outage")
+        return env.http_post(url, headers, body, timeout)
+    return post
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("down", [(PAPERCLIP_URL, HUB_URL), (HUB_URL,), (PAPERCLIP_URL,)], ids=["both", "hub", "paperclip"])
+def test_a_second_yes_sends_the_same_record_to_the_places_that_missed_it(intake_env, down):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(_pending())
+
+    def say(text, message_id, post):
+        return oai.handle_chat_update(_tg_update(text=text, message_id=message_id, reply_to_message={"message_id": 40}), store,
+                                      config=intake_env.make_config(), http_post=post, now=NOW)
+
+    first = say("yes", 50, _failing(intake_env, *down))
+    assert first.status == "delivery_failed" and "to retry, reply yes" in first.reply_text
+    intake_env.posts.clear()
+    assert say("yes?", 51, intake_env.http_post).status == "declined" and intake_env.posts == []
+    second = say("yes", 52, intake_env.http_post)
+    assert second.status == "accepted" and second.record == first.record
+    assert sorted(p["url"].split("/")[2] for p in intake_env.posts) == sorted(d.split("/")[2] for d in down)
+    assert len(_read_store(intake_env.store_path)) == 1
+    assert say("yes", 53, intake_env.http_post) is None   # settled: nothing waits any more
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("how", ["taken back", "run out", "arrived"])
+def test_no_retry_of_a_yes_that_was_taken_back_ran_out_or_arrived(intake_env, how):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(_pending())
+    reply = {"message_id": 40}
+
+    def say(text, message_id, post, now=NOW):
+        return oai.handle_chat_update(_tg_update(text=text, message_id=message_id, reply_to_message=reply, date=int(now.timestamp()) - 5), store,
+                                      config=intake_env.make_config(), http_post=post, now=now)
+
+    say("yes", 50, intake_env.http_post if how == "arrived" else _failing(intake_env, PAPERCLIP_URL, HUB_URL))
+    if how == "taken back":
+        assert say("no", 51, intake_env.http_post).status == "withdrawn"
+    store.register(_pending())
+    intake_env.posts.clear()
+    out = say("yes", 52, intake_env.http_post, NOW + dt.timedelta(hours=3) if how == "run out" else NOW)
+    assert out.status == "declined" and intake_env.posts == []
+
+
+@requires_ai_rules
+def test_a_yes_while_paused_is_neither_signed_nor_sent(intake_env, monkeypatch, tmp_path):
+    from agent import estop
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(_pending())
+
+    def yes(message_id, post=intake_env.http_post):
+        return oai.handle_chat_update(_tg_update(text="yes", message_id=message_id, reply_to_message={"message_id": 40}), store,
+                                      config=intake_env.make_config(), http_post=post, now=NOW)
+
+    estop.engage("test")
+    out = yes(50)
+    assert (out.status, out.code) == ("declined", "paused") and "Hermes is paused" in out.reply_text
+    assert _read_store(intake_env.store_path) == [] and intake_env.posts == []
+    assert estop.disengage() and yes(51, _failing(intake_env, PAPERCLIP_URL, HUB_URL)).status == "delivery_failed"
+    estop.engage("test")
+    assert yes(52).code == "paused" and intake_env.posts == []   # no retry either
+    assert estop.disengage() and yes(53).status == "accepted"

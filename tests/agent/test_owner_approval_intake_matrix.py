@@ -19,6 +19,14 @@ FIXTURE_PATH = Path(__file__).parent / "fixtures" / "approval_phrase_matrix.json
 NOW = dt.datetime(2026, 12, 19, 10, 30, 0, tzinfo=dt.timezone.utc)
 
 
+def _bind_owner_checks(runner):
+    """Give a stand-in runner the gateway's own approval checks."""
+    from gateway.run_busy import GatewayBusySessionMixin as Busy
+    runner._OWNER_CHECK_WAIT_S = Busy._OWNER_CHECK_WAIT_S
+    for name in ("_offer_owner_message", "_withdraw_owner_approval", "_tell_owner"):
+        setattr(runner, name, getattr(Busy, name).__get__(runner))
+
+
 def _find_ai_rules_dir() -> str:
     for env_key in ("AI_RULES_DIR", "AI_RULES_GUARD_DIR"):
         candidate = os.environ.get(env_key, "").strip()
@@ -109,11 +117,27 @@ def test_bare_yes_without_reply_is_normal_chat_not_approval(env):
 
 
 @requires_ai_rules
+@pytest.mark.parametrize("text", ["yes, send wa-health-mail reply to Dr Smith", "yes, send the WA Health reply for wa-health-mail",
+                                  "yes, send reply wa-health-mail but wait"])
+def test_words_beyond_the_ask_never_approve_a_hard_line(env, text):
+    if not hasattr(oai.load_channel_approval(AI_RULES_DIR), "hard_line_words"):
+        pytest.skip("needs the ai-rules version that accepts only the words of the ask")
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    store.register(oai.PendingOwnerRequest(
+        request_id="req-extra", channel="telegram", chat_id=env.owner, asked_at=(NOW - dt.timedelta(minutes=2)).isoformat(),
+        target="wa-health-mail", step="send-reply", question="Send the WA Health reply to Dr Smith?", asked_by="hermes-local",
+        issue_id="JOSA-9999", hard_line="wa-health-send", ask_message_id="77"))
+    msg = _tg_msg(text, owner=env.owner, msg_id=121, date_epoch=int((NOW - dt.timedelta(minutes=1)).timestamp()), reply_to_msg_id="77")
+    out = oai.handle_chat_update(msg, store, config=env.cfg, paperclip_sink=env.sent.append, now=NOW)
+    assert out is not None and out.status == "declined" and not env.sent
+
+
+@requires_ai_rules
 def test_shared_phrase_matrix_via_handle_chat_update(env):
     import inspect
     ca = oai.load_channel_approval(AI_RULES_DIR)
     if "expected_digest" not in inspect.signature(ca.take_approval).parameters:
-        pytest.skip("full phrase matrix requires BigSimmo/ai-rules#780 (main lacks I approve / SAFE_IDIOM_RE)")
+        pytest.skip("full phrase matrix requires the ai-rules version with request digests")
     base = env.data["base_request"]
     owner = env.owner
     for idx, case in enumerate(env.data["cases"], start=1):
@@ -427,6 +451,8 @@ def test_pr_reference_table():
         ("yes, wa-health-mail", "wa-health-mail", "send-reply", "wa-health-send", False),
         ("yes, draft wa-health-mail reply", "wa-health-mail", "send-reply", "wa-health-send", False),
         ("yes, send wa-health-mail reply", "wa-health-mail", "send-reply", "wa-health-send", True),
+        ("yes, draft wa-health-mail reply to Dr Smith", "wa-health-mail", "send-reply", "wa-health-send", False),
+        ("yes, send reply wa-health-mail", "wa-health-mail", "send-reply", "wa-health-send", True),
         ("yes, prod-db", "prod-db", "exec-approval", "unrecoverable-delete", False),
         ("yes, exec approval prod-db", "prod-db", "exec approval", "unrecoverable-delete", False),
         ("yes, exec approval prod-db", "prod-db", "EXEC_APPROVAL", "unrecoverable-delete", False),
@@ -479,7 +505,9 @@ def test_hard_line_requires_matching_operation_and_exact_target_via_handle_chat_
         assert len(env.sent) == 1
     else:
         assert out.status == "declined"
-        assert out.code == "hard-line-needs-explicit-words"
+        # A recipient the ask never named may be refused as such before the hard-line wording check.
+        codes = {"hard-line-needs-explicit-words"} | ({"target-mismatch"} if "Dr Smith" in text else set())
+        assert out.code in codes
         assert out.record is None
         assert env.sent == []
 
@@ -512,6 +540,8 @@ def test_named_recipient_must_be_the_asked_recipient(env, monkeypatch, force_com
         monkeypatch.setattr(ca, "take_approval", legacy_take)
         monkeypatch.setattr(ca, "check_event", lambda *a, **k: "hard_line" if hard_line else "low", raising=False)
         monkeypatch.setattr(oai, "load_channel_approval", lambda _p: ca)
+    elif expect_accept and hasattr(oai.load_channel_approval(AI_RULES_DIR), "hard_line_words"):
+        expect_accept = False   # the newer shared rule accepts only the words of the ask, so it asks again
     if "jones" in text.lower():
         # Hermes's own rules refuse another recipient even when the shared check is skipped.
         req = SimpleNamespace(target="discharge-summary", step="send", question="Send discharge-summary to Dr Smith?")
@@ -694,6 +724,7 @@ def test_bare_reply_after_intake_approval_never_resolves_blocked_prompt(env, mon
         _handle_deny_command=approve, _hm_owner_approval_reply=no_intake, _delivery_adapter_for=lambda s: None,
     )
     runner._owner_intake_pending = lambda source: Busy._owner_intake_pending(runner, source)
+    _bind_owner_checks(runner)
     monkeypatch.setattr(ta, "has_blocking_approval", lambda key: True)
     event = SimpleNamespace(allow_gateway_control=True, text=text,
                             source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id=env.owner))

@@ -101,6 +101,9 @@ def _same_chat_key_slots(
     return None
 
 
+_OWNER_CHECKS: set[asyncio.Task] = set()   # keeps a slow approval check alive after its message has gone on
+
+
 class GatewayBusySessionMixin:
     """Busy-session queueing, slot claims, slash dispatch tables, destructive-slash confirmation."""
 
@@ -670,6 +673,58 @@ class GatewayBusySessionMixin:
         # An approval just taken by intake leaves its exec prompt blocked: a later bare "yes" must not resolve it.
         return selection.pending is not None or selection.ambiguous or store.recently_decided(chat_id)
 
+    async def _offer_owner_message(self, event: MessageEvent, handler: str) -> Any:
+        """Give the raw Telegram message to one of the owner-approval handlers. ``None`` when it isn't theirs, or on any
+        fault: approval code must never swallow a message."""
+        raw = getattr(event, "raw_message", None)
+        if (raw is None or getattr(event, "internal", False) or not event.allow_gateway_control
+                or getattr(event.source, "platform", None) != Platform.TELEGRAM):
+            return None
+        try:
+            from agent import owner_approval_intake as oai
+            config = getattr(self, "_owner_approval_config", None) or oai.load_intake_config()
+            if not config.enabled:
+                return None
+            now_fn = getattr(self, "_owner_approval_now", None)
+            return await asyncio.to_thread(
+                getattr(oai, handler), raw,
+                getattr(self, "_owner_approval_pending_store", None) or oai.get_default_pending_store(),
+                config=config, edited_override=bool(getattr(event, "edit_revision", None)),
+                http_post=getattr(self, "_owner_approval_http_post", None),
+                now=now_fn() if callable(now_fn) else None,
+            )
+        except Exception:
+            logger.warning("Owner approval check failed", exc_info=True)
+            return None
+
+    async def _tell_owner(self, event: MessageEvent, text: Optional[str]) -> None:
+        """Say what the approval code did, beside the message's own way through."""
+        try:
+            adapter = self._delivery_adapter_for(event.source) if text else None
+            if adapter:
+                await self._send_busy_reply(event, adapter, text, plain_anchor=True)
+        except Exception:
+            logger.warning("Owner approval notice not sent", exc_info=True)
+
+    # How long "stop" waits for the approval check (which may post a note) before it goes on to the running job.
+    _OWNER_CHECK_WAIT_S = 2.0
+
+    async def _withdraw_owner_approval(self, event: MessageEvent, handler: str = "handle_withdrawal") -> None:
+        """Offer a message that arrives mid-turn to the approval check, once, and say what was cancelled or refused.
+        The message itself still goes on: "stop" must also reach the running agent, however slow the check is."""
+        if getattr(event, "_owner_approval_offered", False):
+            return
+        event._owner_approval_offered = True
+
+        async def check() -> None:
+            outcome = await self._offer_owner_message(event, handler)
+            await self._tell_owner(event, getattr(outcome, "reply_text", None))
+
+        task = asyncio.create_task(check())
+        _OWNER_CHECKS.add(task)
+        task.add_done_callback(_OWNER_CHECKS.discard)
+        await asyncio.wait({task}, timeout=self._OWNER_CHECK_WAIT_S)
+
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.
 
@@ -678,6 +733,7 @@ class GatewayBusySessionMixin:
         # A bare "yes" while blocked on a dangerous-command approval must reach the approval handler,
         # not queue behind a turn that can't start until it resolves (auto-deny deadlock). Gated on
         # has_blocking_approval so a conversational "yes" never fires a command.
+        await self._withdraw_owner_approval(event)
         try:
             from tools.approval import has_blocking_approval
             # --- Approval response routing (#46866) --- When the agent is blocked waiting for a
@@ -1174,7 +1230,7 @@ class GatewayBusySessionMixin:
         if args.lower() in {"off", "resume", "stop", "disengage"}:
             if estop.disengage():
                 return t("gateway.pause.resumed")
-            return t("gateway.pause.not_paused")
+            return estop.paused_reply() or t("gateway.pause.not_paused")  # A stop file may be stuck.
         state = estop.get_state()
         if state is not None and not args:
             suffix = t("gateway.pause.reason_suffix", reason=state.get("reason")) if state.get("reason") else ""

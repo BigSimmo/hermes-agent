@@ -32,10 +32,14 @@ def cmd_pause(args: argparse.Namespace) -> int:
 
 def cmd_resume(args: argparse.Namespace) -> int:
     """Disengage the global emergency stop."""
-    from agent.estop import disengage, sentinel_path
+    from agent.estop import disengage, remaining_sentinels, sentinel_path
 
     if disengage():
         print("▶️  Hermes resumed — dispatch picks up on the next tick.")
+    elif left := remaining_sentinels():
+        print(f"Still paused: could not read or remove {', '.join(map(str, left))}.\n"
+              "    Fix access to that folder, then run `hermes resume` again.")
+        return 1
     else:
         print(f"Hermes is not paused (no sentinel at {sentinel_path()}).")
     return 0

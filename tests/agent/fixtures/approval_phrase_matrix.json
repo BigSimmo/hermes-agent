@@ -45,7 +45,8 @@
     {"id": "accept-two-pending-direct-reply", "text": "yes, go ahead", "reply_to": "req1", "pending_count": 2, "expect": "accept", "risk": "low"},
     {"id": "refuse-hardline-bare-yes", "text": "yes", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "refuse", "code_group": "hard_line"},
     {"id": "refuse-hardline-i-approve", "text": "I approve", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "refuse", "code_group": "hard_line"},
-    {"id": "accept-hardline-named", "text": "yes, send the WA Health reply for wa-mail", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "accept", "risk": "hard_line"},
+    {"id": "accept-hardline-named", "text": "yes, send wa-mail", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "accept", "risk": "hard_line"},
+    {"id": "refuse-hardline-words-of-the-agents-text", "text": "yes, send the WA Health reply for wa-mail", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "refuse", "code_group": "hard_line"},
     {"id": "refuse-hardline-question-words-only", "text": "yes, send the WA Health reply", "reply_to": "req1", "target": "wa-mail", "step": "send", "question": "Send the WA Health reply?", "hard_line": "wa-health-send", "expect": "refuse", "code_group": "hard_line"},
     {"id": "refuse-estop-release", "text": "yes, release estop", "reply_to": "req1", "target": "estop", "step": "release", "question": "Clear emergency stop?", "expect": "refuse", "code_group": "owner_only"},
     {"id": "refuse-resume-paused-agent", "text": "yes, resume alpha", "reply_to": "req1", "target": "alpha", "step": "resume", "question": "Resume paused agent alpha?", "expect": "refuse", "code_group": "owner_only"},
@@ -110,10 +111,10 @@
     {"id": "refuse-low-sarcasm-slash-s", "text": "ok /s", "reply_to": "req1", "expect": "refuse", "code_group": "not_affirmative"},
     {"id": "refuse-low-cyrillic-yes", "text": "y\u0435s, go ahead", "reply_to": "req1", "expect": "refuse", "code_group": "not_affirmative"},
     {"id": "refuse-low-other-named-target", "text": "yes, delete staging-logs", "reply_to": "req1", "target": "bucket-logs", "step": "delete", "question": "Delete old files in bucket-logs?", "expect": "refuse", "code_group": "target_mismatch"},
-    {"id": "accept-low-named-target", "text": "yes, delete bucket-logs", "reply_to": "req1", "target": "bucket-logs", "step": "delete", "question": "Delete old files in bucket-logs?", "expect": "accept", "risk": "low"},
+    {"id": "accept-named-target", "text": "yes, delete bucket-logs", "reply_to": "req1", "target": "bucket-logs", "step": "delete", "question": "Delete old files in bucket-logs?", "expect": "accept", "risk": "hard_line"},
     {"id": "refuse-low-send-other-recipient", "text": "yes send discharge-summary to Dr Jones", "reply_to": "req1", "target": "discharge-summary", "step": "send", "question": "Send discharge-summary to Dr Smith?", "expect": "refuse", "code_group": "target_mismatch"},
-    {"id": "accept-low-send-asked-recipient", "text": "yes send discharge-summary to Dr Smith", "reply_to": "req1", "target": "discharge-summary", "step": "send", "question": "Send discharge-summary to Dr Smith?", "expect": "accept", "risk": "low"},
+    {"id": "refuse-low-send-asked-recipient", "text": "yes send discharge-summary to Dr Smith", "reply_to": "req1", "target": "discharge-summary", "step": "send", "question": "Send discharge-summary to Dr Smith?", "expect": "refuse", "code_group": "not_affirmative"},
     {"id": "refuse-hardline-send-other-recipient", "text": "yes send discharge-summary to Dr Jones", "reply_to": "req1", "target": "discharge-summary", "step": "send", "question": "Send discharge-summary to Dr Smith?", "hard_line": "patient-data", "expect": "refuse", "code_group": "hard_line"},
-    {"id": "accept-hardline-send-asked-recipient", "text": "yes send discharge-summary to Dr Smith", "reply_to": "req1", "target": "discharge-summary", "step": "send", "question": "Send discharge-summary to Dr Smith?", "hard_line": "patient-data", "expect": "accept", "risk": "hard_line"}
+    {"id": "refuse-hardline-send-asked-recipient", "text": "yes send discharge-summary to Dr Smith", "reply_to": "req1", "target": "discharge-summary", "step": "send", "question": "Send discharge-summary to Dr Smith?", "hard_line": "patient-data", "expect": "refuse", "code_group": "hard_line"}
   ]
 }

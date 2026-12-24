@@ -1,0 +1,22 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# Switchboard text-only answer endpoint (agent-estate vm/switchboard/HERMES-CLOUD-ROUTE.md).
+# Off unless HERMES_TEXT is truthy. It listens on 127.0.0.1:8765 only, and it answers only
+# while the root-owned /etc/hermes-text/enabled exists. Delete that file for an instant off,
+# or unset HERMES_TEXT for an off that survives a restart. The ACCESS_* values are not secrets.
+case "${HERMES_TEXT:-}" in
+    1|true|TRUE|True|yes|YES|Yes) ;;
+    *) exit 0 ;;
+esac
+for v in ACCESS_TEAM_DOMAIN ACCESS_AUD ACCESS_CLIENT_ID; do
+    eval "val=\${$v:-}"
+    if [ -z "$val" ]; then echo "hermes-text: $v unset, staying off" >&2; exit 0; fi
+done
+install -d -o root -g root -m 0755 /etc/hermes-text
+: > /etc/hermes-text/enabled
+chown root:root /etc/hermes-text/enabled
+chmod 0644 /etc/hermes-text/enabled
+cd /
+exec s6-setuidgid hermes env -i PATH=/usr/bin:/bin HOME=/opt/data \
+    ACCESS_TEAM_DOMAIN="$ACCESS_TEAM_DOMAIN" ACCESS_AUD="$ACCESS_AUD" ACCESS_CLIENT_ID="$ACCESS_CLIENT_ID" \
+    /opt/hermes/.venv/bin/python -I -B -X utf8 /opt/switchboard/hermes-text-endpoint.py

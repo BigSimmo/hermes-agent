@@ -1,0 +1,7 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# Exit 125 (do not restart) when switched off, so the slot reports down. Same pattern as dashboard.
+case "${HERMES_TEXT:-}" in
+    1|true|TRUE|True|yes|YES|Yes) exit 0 ;;
+    *) exit 125 ;;
+esac

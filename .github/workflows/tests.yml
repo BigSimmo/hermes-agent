@@ -101,6 +101,11 @@ jobs:
           persist-credentials: false
           token: ${{ secrets.AI_RULES_READ_TOKEN || github.token }}
 
+      - name: Move ai-rules out of the checkout
+        # actions/checkout can only write inside the workspace, but several tests scan every Python
+        # file under the repository root and would judge ai-rules' files by this repository's rules.
+        run: mv "$GITHUB_WORKSPACE/ai-rules" "$RUNNER_TEMP/ai-rules"
+
       - name: Restore per-file duration cache
         # scripts/run_tests_parallel.py raises a file's timeout to
         # 3x its last healthy duration (_effective_file_timeout) so a
@@ -129,7 +134,7 @@ jobs:
           scripts/run_tests.sh
         env:
           HERMES_TEST_SLICE: ${{ matrix.slice }}/${{ strategy.job-total }}
-          AI_RULES_DIR: ${{ github.workspace }}/ai-rules
+          AI_RULES_DIR: ${{ runner.temp }}/ai-rules
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_WORKERS: ${{ github.repository == 'NousResearch/hermes-agent' && 32 || 4 }}
           HERMES_TEST_FILE_TIMEOUT: 600

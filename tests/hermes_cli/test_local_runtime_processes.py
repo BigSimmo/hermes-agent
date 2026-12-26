@@ -174,7 +174,8 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
 
     def assign(job, proc):
         children.append(proc)
-        assert psutil.Process(proc.pid).status() == psutil.STATUS_STOPPED
+        child = psutil.Process(proc.pid)
+        assert child.status() == psutil.STATUS_STOPPED, (child.cmdline(), child.threads())
         assert not marker.exists()
         # Query the actual kernel object, not implementation source/constants.
         limits = processes._ExtendedLimits()

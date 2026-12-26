@@ -1606,8 +1606,7 @@ def _record_id(chat_id: str, message_id: str) -> str:
 
 def _read_records(path: str) -> list[dict[str, Any]]:
     try:
-        # Only RecordStore writes this file, without a BOM; one means it was changed elsewhere, so refuse it.
-        lines = Path(path).read_text(encoding="utf-8").splitlines()  # windows-footgun: ok — strict on purpose
+        lines = Path(path).read_text(encoding="utf-8").splitlines()  # windows-footgun: ok — RecordStore writes no BOM; refuse one
     except FileNotFoundError:
         return []
     records = [json.loads(line) for line in lines if line.strip()]

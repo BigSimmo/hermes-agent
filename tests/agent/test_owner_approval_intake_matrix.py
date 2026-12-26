@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agent import owner_approval_intake as oai
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "approval_phrase_matrix.json"
-NOW = dt.datetime(2026, 12, 19, 10, 30, 0, tzinfo=dt.timezone.utc)
+NOW = dt.datetime(2026, 12, 19, 10, 30, 0, tzinfo=dt.UTC)
 
 
 def _bind_owner_checks(runner):

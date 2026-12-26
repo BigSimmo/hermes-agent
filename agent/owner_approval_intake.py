@@ -58,7 +58,7 @@ SinkFn = Callable[[dict[str, Any]], None]
 _IMPORT_LOCK = threading.RLock()
 _CONFIG_CACHE_LOCK = threading.RLock()
 _RECORDS_LOCK = threading.RLock()   # a yes being signed and a "no" taking it back never overlap
-_CONFIG_CACHE: dict[str, tuple[int, int, "OwnerIntakeConfig"]] = {}
+_CONFIG_CACHE: dict[str, tuple[int, int, OwnerIntakeConfig]] = {}
 
 
 class IntakeUnavailable(RuntimeError):
@@ -132,7 +132,7 @@ class PendingSelection:
 
 
 def _utcnow() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 class PendingRequestStore:
@@ -691,12 +691,12 @@ def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: b
 
 # Deletes that can't be undone, whether or not the asker marked them as a hard line.
 # ``rm`` with a flag anywhere after it, so ``rm /srv/old -rf`` counts and the option in ``docker run --rm -it`` doesn't.
-_DELETES_RE = re.compile(r"(?<![\w-])rm\s(?:[^;&|\n]*\s)?-|\b(?:shred|wipefs|mkfs|remove-item)\b", re.I)
+_DELETES_RE = re.compile(r"(?<![\w-])rm\s(?:[^;&|\n]*\s)?-|\b(?:shred|wipefs|mkfs|remove-item)\b", re.IGNORECASE)
 # Words that add nothing to a yes to a command. Every other word he types must be the command's own.
 _PLAIN_WORDS = (_STRICT_FILLER | {"thanks", "run", "command"}) - {"for", "to", "of", "now"}
-_SAYS_YES_RE = re.compile(r"\W*(?:(?:i\s+)?approved?|yes|yep|yeah|y|ok|okay|sure|go ahead|do it|proceed|confirm(?:ed)?)\b", re.I)
+_SAYS_YES_RE = re.compile(r"\W*(?:(?:i\s+)?approved?|yes|yep|yeah|y|ok|okay|sure|go ahead|do it|proceed|confirm(?:ed)?)\b", re.IGNORECASE)
 # Counts as a plain yes to an ordinary command only; a hard line still needs the command's own words.
-_RUN_IT_RE = re.compile(r"\W*(?:please\s+)?run\s+(?:it|this|that)\b", re.I)
+_RUN_IT_RE = re.compile(r"\W*(?:please\s+)?run\s+(?:it|this|that)\b", re.IGNORECASE)
 _EDGE = ",.:;!`'\"()"
 _SIMPLE_WORD_RE = re.compile(r"[\w@%+=,./:-]*[\w@%+=/-]")
 _SMART = str.maketrans({"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'", "\u2014": "--", "\u2013": "-"})
@@ -1072,7 +1072,7 @@ def _date_to_iso_with_tz(raw_date: Any) -> str:
     if raw_date is None or isinstance(raw_date, bool):
         return ""
     if isinstance(raw_date, (int, float)):
-        return dt.datetime.fromtimestamp(raw_date, tz=dt.timezone.utc).isoformat()
+        return dt.datetime.fromtimestamp(raw_date, tz=dt.UTC).isoformat()
     if isinstance(raw_date, dt.datetime):
         return raw_date.isoformat()
     if isinstance(raw_date, str):
@@ -1461,7 +1461,7 @@ def _handle_telegram_update_inner(
         named = _names_request(ev.text, pending, allow_step_only=(pending_count == 1 and not hard_line))
         if not supports_extended:
             if pending.expires_at:
-                exp = dt.datetime.fromisoformat(pending.expires_at.replace("Z", "+00:00"))
+                exp = dt.datetime.fromisoformat(pending.expires_at.replace("Z", "+00:00"))  # noqa: FURB162 - the fix would change how odd stamps parse
                 if eff_now > exp:
                     raise ca.Declined("request-expired", "pending request expired")
             if (pending.action_digest or eff_expected_digest) and pending.action_digest != eff_expected_digest:
@@ -1573,17 +1573,17 @@ _STOP_FILLER = _STOP_WORDS | frozenset(
     "and or please pls now yet just actually sorry oh ok okay yes yep yeah hey hang back take taken changed mind never approval "
     "approvals approved approve request requests command task action all everything every both one ones thanks thank run lets "
     "way said mate".split())
-_STOP_PHRASE_RE = re.compile(r"\btak(?:e|en|ing)\b.{0,40}\bback\b|\bchanged my mind\b|\bnever mind\b|\bhang on\b|[\U0001f44e\u274c\U0001f6d1\u26d4\u270b]", re.I)
-_STOPPISH_RE = re.compile(rf"\b(?:{'|'.join(sorted(_STOP_WORDS))})\b|n['\u2019]t\b|{_STOP_PHRASE_RE.pattern}", re.I)
+_STOP_PHRASE_RE = re.compile(r"\btak(?:e|en|ing)\b.{0,40}\bback\b|\bchanged my mind\b|\bnever mind\b|\bhang on\b|[\U0001f44e\u274c\U0001f6d1\u26d4\u270b]", re.IGNORECASE)
+_STOPPISH_RE = re.compile(rf"\b(?:{'|'.join(sorted(_STOP_WORDS))})\b|n['\u2019]t\b|{_STOP_PHRASE_RE.pattern}", re.IGNORECASE)
 # "No" that isn't one, and a stop that is itself negated ("don't cancel it").
 _FRIENDLY_NO_RE = re.compile(
     r"\bno (?:worries|problem|probs|rush|stress|hurry)\b|\bnot a problem\b|\bdon['\u2019]?t worry\b"
-    r"|\b(?:no need to|don['\u2019]?t(?: need to)?) ask(?: me)? again\b", re.I)
-_DONT_STOP_RE = re.compile(rf"\b(?:don['\u2019]?t|do not|never|not|no need to)\s+(?:{'|'.join(sorted(_STOP_WORDS))}|take)\b", re.I)
+    r"|\b(?:no need to|don['\u2019]?t(?: need to)?) ask(?: me)? again\b", re.IGNORECASE)
+_DONT_STOP_RE = re.compile(rf"\b(?:don['\u2019]?t|do not|never|not|no need to)\s+(?:{'|'.join(sorted(_STOP_WORDS))}|take)\b", re.IGNORECASE)
 
 
 # How an unlinked no starts, among what ``looks_like_yes_no`` lets in.
-_NO_START_RE = re.compile(r"\s*(?:no|nope|nah|n|deny|denied|reject|cancel|stop|don['\u2019]?t|do not)\b", re.I)
+_NO_START_RE = re.compile(r"\s*(?:no|nope|nah|n|deny|denied|reject|cancel|stop|don['\u2019]?t|do not)\b", re.IGNORECASE)
 
 
 def is_refusal(raw_update: Any, *, even_after_yes: bool = False) -> bool:
@@ -1829,7 +1829,7 @@ def _withdraw(
         verdict, named, linked = "no", [], his_yes   # he changed his yes into something else
     else:
         verdict, named = _read_no(text, live + waiting, linked)
-        if reply_to and linked is None and not quoted and not named and not re.search(r"\bapprov", text, re.I):
+        if reply_to and linked is None and not quoted and not named and not re.search(r"\bapprov", text, re.IGNORECASE):
             return None   # his answer to some other message
     if not verdict or (not edited and not store.first_offer(chat_id, ev.message_id)):
         return None

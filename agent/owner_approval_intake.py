@@ -874,9 +874,9 @@ def load_intake_config(
         if config_path is None:
             from hermes_constants import get_hermes_home
             config_path = get_hermes_home() / "config.yaml"
-        if not config_path.is_file():
+        if not config_path.is_file():  # config-reader: ok — strict fail-closed parse of the raw local file
             return OwnerIntakeConfig()
-        st = config_path.stat()
+        st = config_path.stat()  # config-reader: ok — strict fail-closed parse of the raw local file
         cache_key = str(config_path.resolve())
         with _CONFIG_CACHE_LOCK:
             cached = _CONFIG_CACHE.get(cache_key)
@@ -884,7 +884,7 @@ def load_intake_config(
                 return cached[2]
         if st.st_size > 512 * 1024:
             return OwnerIntakeConfig()
-        text = config_path.read_text(encoding="utf-8-sig")
+        text = config_path.read_text(encoding="utf-8-sig")  # config-reader: ok — strict fail-closed parse of the raw local file
         from agent.guard_attestation import _strict_yaml_load
         doc = _strict_yaml_load(text)
         parsed = _parse_intake_block(doc)
@@ -1606,7 +1606,8 @@ def _record_id(chat_id: str, message_id: str) -> str:
 
 def _read_records(path: str) -> list[dict[str, Any]]:
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        # Only RecordStore writes this file, without a BOM; one means it was changed elsewhere, so refuse it.
+        lines = Path(path).read_text(encoding="utf-8").splitlines()  # windows-footgun: ok — strict on purpose
     except FileNotFoundError:
         return []
     records = [json.loads(line) for line in lines if line.strip()]

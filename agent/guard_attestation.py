@@ -78,7 +78,7 @@ def remote_ask_configured(config_path: Optional[Path] = None) -> bool:
         if config_path is None:
             from hermes_constants import get_hermes_home
             config_path = get_hermes_home() / "config.yaml"
-        text = config_path.read_text(encoding="utf-8-sig")
+        text = config_path.read_text(encoding="utf-8-sig")  # config-reader: ok — raw text needed to warn about a leftover key
         if len(text) > 512 * 1024:
             return False
         doc = _strict_yaml_load(text)
@@ -87,7 +87,7 @@ def remote_ask_configured(config_path: Optional[Path] = None) -> bool:
     except Exception:
         # Unparseable config: fall back to a plain text check so a leftover key still gets its warning.
         try:
-            return "remote_ask" in config_path.read_text(encoding="utf-8-sig")
+            return "remote_ask" in config_path.read_text(encoding="utf-8-sig")  # config-reader: ok — raw text needed to warn about a leftover key
         except Exception:
             return False
 

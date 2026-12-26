@@ -3148,6 +3148,28 @@ approvals:
     APPROVE docker compose restarts in ~/deploys — they are routine here.
 ```
 
+### Signed owner approvals (`approvals.owner_intake`)
+
+Records an approval that the owner types in a private Telegram chat as a signed record, using the shared `ai-rules` approval code. It is off by default and does nothing until `enabled` is `true`. Set the paths and addresses on each machine; never commit them.
+
+```yaml
+approvals:
+  owner_intake:
+    enabled: false             # Only the literal true turns it on
+    taken_by: ""               # Which agent takes the approval: hermes-local or hermes-cloud
+    ai_rules_path: ""          # Folder holding the ai-rules checkout
+    allowlist_path: ""         # File listing who may approve
+    signing_key_path: ""       # File holding the private signing key
+    key_id: "k1"               # Name of that key, stored in each record
+    record_store_path: ""      # File where records are kept
+    paperclip_endpoint: ""     # Paperclip address that receives the signed record
+    paperclip_token_env: ""    # Name of the environment variable holding the Paperclip token
+    hub_endpoint: ""           # Optional: hub address that also receives each record
+    hub_token_env: ""          # Name of the environment variable holding the hub token
+```
+
+The two `*_token_env` settings take the variable's name, not the token itself.
+
 
 ## Checkpoints
 

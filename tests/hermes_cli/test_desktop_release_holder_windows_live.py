@@ -59,6 +59,13 @@ def _promote(desktop_dir: Path, staging: Path) -> tuple[Path | None, str]:
         return None, str(exc)
 
 
+def _assert_all_exit(tree: list) -> None:
+    """Only the cwd holders are terminated. A helper's own child that holds nothing (for example a console
+    host) ends by itself shortly after they do, so wait for it, as ``helper.wait`` does."""
+    _gone, alive = psutil.wait_procs(tree, timeout=10)
+    assert not alive, alive
+
+
 def test_blocked_swap_names_the_foreign_holder_and_leaves_it_running(swap_fixture, capsys):
     desktop_dir, staging, live_root, helper = swap_fixture
 
@@ -108,7 +115,7 @@ def test_consented_retry_closes_exactly_the_holder_and_promotes(swap_fixture, ca
     assert promoted == live_root / "Hermes.exe"
     assert promoted.read_text(encoding="utf-8") == "new"
     assert helper.wait(10) is not None
-    assert not [p.pid for p in tree if p.is_running()]
+    _assert_all_exit(tree)
     assert not consent.exists(), "a consent covers one retry only"
     assert "Closed with your consent: " in capsys.readouterr().out
 
@@ -172,7 +179,7 @@ def test_a_program_in_a_sibling_unpacked_folder_is_neither_named_nor_closed(swap
 
         assert error == "" and promoted == live_root / "Hermes.exe"
         assert helper.wait(10) is not None
-        assert not [p.pid for p in tree if p.is_running()]
+        _assert_all_exit(tree)
         assert all(p.is_running() for p in sibling_tree), "closed a program that never held the renamed folder"
         assert f"pid {sibling.pid}" not in capsys.readouterr().out
     finally:

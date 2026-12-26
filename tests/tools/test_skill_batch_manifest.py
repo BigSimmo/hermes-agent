@@ -27,7 +27,7 @@ def _ops():
 
 
 def _staged(env, ops=None):
-    smt, wa, home = env
+    _smt, wa, _home = env
     payload = {"action": "batch", "operations": ops or _ops()}
     payload["manifest"] = wa.batch_manifest(payload["operations"])
     return payload
@@ -38,7 +38,7 @@ def _snapshot(home):
 
 
 def _refused(env, payload, needle):
-    smt, wa, home = env
+    smt, _wa, home = env
     before = _snapshot(home)
     out = json.loads(smt.apply_skill_pending(payload))
     assert out["success"] is False
@@ -47,7 +47,7 @@ def _refused(env, payload, needle):
 
 
 def test_exact_files_apply(env):
-    smt, wa, home = env
+    smt, _wa, home = env
     out = json.loads(smt.apply_skill_pending(_staged(env)))
     assert out["success"], out
     assert (home / "skills" / "probe" / "references" / "a.md").read_text() == "a"
@@ -78,7 +78,7 @@ def test_non_content_op_change_refused(env):
 
 
 def test_disk_change_after_staging_refused(env):
-    smt, wa, home = env
+    _smt, _wa, home = env
     d = home / "skills" / "probe"
     d.mkdir()
     (d / "SKILL.md").write_text(SK.format(n="probe"))
@@ -101,7 +101,7 @@ def test_legacy_pending_without_manifest_refused(env):
 
 
 def test_staging_records_manifest_and_diff_shows_digest(env):
-    smt, wa, home = env
+    smt, wa, _home = env
     from unittest.mock import patch
 
     class D:
@@ -136,7 +136,7 @@ NEW_MD = SK.format(n="probe").replace("Step 1.", "Step 2 rewritten.")
 
 @pytest.mark.parametrize("fp", [None, "references/ignored.md"])
 def test_patch_content_maps_to_skill_md_and_folds_content(env, fp):
-    smt, wa, home = env
+    _smt, wa, home = env
     _installed(home)
     op = {"action": "patch", "name": "probe", "content": NEW_MD}
     if fp:
@@ -148,7 +148,7 @@ def test_patch_content_maps_to_skill_md_and_folds_content(env, fp):
 
 @pytest.mark.parametrize("fp", [None, "references/ignored.md"])
 def test_patch_content_skill_md_drift_after_staging_refused(env, fp):
-    smt, wa, home = env
+    _smt, _wa, home = env
     d = _installed(home)
     op = {"action": "patch", "name": "probe", "content": NEW_MD}
     if fp:
@@ -160,7 +160,7 @@ def test_patch_content_skill_md_drift_after_staging_refused(env, fp):
 
 
 def test_patch_content_applies_when_unchanged(env):
-    smt, wa, home = env
+    smt, _wa, home = env
     d = _installed(home)
     p = _staged(env, [{"action": "patch", "name": "probe", "content": NEW_MD, "file_path": "references/x.md"}])
     assert json.loads(smt.apply_skill_pending(p))["success"]
@@ -169,7 +169,7 @@ def test_patch_content_applies_when_unchanged(env):
 
 
 def test_two_spellings_of_one_file_give_one_entry(env):
-    smt, wa, home = env
+    _smt, wa, home = env
     _installed(home)
     ops = [{"action": "write_file", "name": "probe", "file_path": "references/./a.md", "file_content": "a"},
            {"action": "write_file", "name": "probe", "file_path": "references/sub/../a.md", "file_content": "a"}]
@@ -180,7 +180,7 @@ def test_two_spellings_of_one_file_give_one_entry(env):
 
 
 def test_default_name_resolved_like_apply(env):
-    smt, wa, home = env
+    _smt, wa, _home = env
     m = wa.batch_manifest([{"action": "write_file", "file_path": "references/a.md", "file_content": "a"}], "probe")
     assert set(m["files"]) == {"probe/references/a.md"}
 
@@ -198,7 +198,7 @@ def test_default_name_resolved_like_apply(env):
 ])
 def test_manifest_names_exactly_the_file_apply_touches(env, op, expected):
     """For every batchable op: the manifest entries == the files the apply really changes."""
-    smt, wa, home = env
+    smt, _wa, home = env
     if op["action"] != "create":
         _installed(home, extra={"references/r.md": "old"})
     root = home / "skills"
@@ -216,7 +216,7 @@ def test_manifest_names_exactly_the_file_apply_touches(env, op, expected):
 
 def test_delete_is_sole_op_and_not_batched(env):
     """delete never goes through the batch manifest (sole-op path)."""
-    smt, wa, home = env
+    smt, _wa, home = env
     _installed(home)
     out = json.loads(smt.skill_manage(action="", name="", operations=[
         {"action": "delete", "name": "probe"}, {"action": "write_file", "name": "probe",
@@ -225,7 +225,7 @@ def test_delete_is_sole_op_and_not_batched(env):
 
 
 def test_drift_between_early_check_and_write_refused_under_lock(env, monkeypatch):
-    smt, wa, home = env
+    smt, _wa, home = env
     d = _installed(home, extra={"references/x.md": "old"})
     p = _staged(env, [{"action": "write_file", "name": "probe", "file_path": "references/x.md",
                        "file_content": "new"}])
@@ -246,7 +246,7 @@ def test_drift_between_early_check_and_write_refused_under_lock(env, monkeypatch
 
 
 def test_diff_shows_recomputed_digest_and_flags_mismatch(env):
-    smt, wa, home = env
+    _smt, wa, home = env
     d = _installed(home, extra={"x.md": "old"})
     p = _staged(env, [{"action": "write_file", "name": "probe", "file_path": "references/x.md",
                        "file_content": "new"}])

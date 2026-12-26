@@ -35,7 +35,7 @@ def _ops():
 
 
 def _stage(env, ops=None):
-    smt, wa, home, _ = env
+    smt, wa, _home, _ = env
     with patch.object(wa, "evaluate_gate", return_value=_Staged()):
         r = json.loads(smt.skill_manage(action="", name="", operations=ops or _ops()))
     assert r.get("pending_id"), r
@@ -47,7 +47,7 @@ def _files(home):
 
 
 def test_right_digest_applies(env):
-    smt, wa, home, handle = env
+    _smt, wa, home, handle = env
     rec = _stage(env)
     digest = rec["payload"]["manifest"]["digest"]
     out = handle(wa.SKILLS, ["approve", rec["id"], digest[:12]])
@@ -57,7 +57,7 @@ def test_right_digest_applies(env):
 
 
 def test_digest_from_diff_output_applies(env):
-    smt, wa, home, handle = env
+    _smt, wa, _home, handle = env
     rec = _stage(env)
     shown = wa.skill_pending_diff(rec).split("batch digest: ")[1][:12]
     assert "Approved 1" in handle(wa.SKILLS, ["approve", rec["id"], shown.upper()])
@@ -65,7 +65,7 @@ def test_digest_from_diff_output_applies(env):
 
 @pytest.mark.parametrize("extra", [[], ["deadbeefdead"], ["0" * 12], ["abc123"], ["zzzzzzzzzzzz"]])
 def test_wrong_short_or_missing_digest_refused_nothing_written(env, extra):
-    smt, wa, home, handle = env
+    _smt, wa, home, handle = env
     rec = _stage(env)
     out = handle(wa.SKILLS, ["approve", rec["id"], *extra])
     assert "Approved 0" in out and "digest" in out, out
@@ -74,7 +74,7 @@ def test_wrong_short_or_missing_digest_refused_nothing_written(env, extra):
 
 
 def test_digest_checked_against_value_recomputed_at_apply_time(env):
-    smt, wa, home, handle = env
+    _smt, wa, home, handle = env
     d = home / "skills" / "demo"
     (d / "references").mkdir(parents=True)
     (d / "SKILL.md").write_text(SK.format(n="demo"))
@@ -87,7 +87,7 @@ def test_digest_checked_against_value_recomputed_at_apply_time(env):
 
 
 def test_apply_skill_pending_itself_refuses_wrong_digest(env):
-    smt, wa, home, _ = env
+    smt, _wa, home, _ = env
     rec = _stage(env)
     out = json.loads(smt.apply_skill_pending(rec["payload"], reviewed_digest="1" * 12))
     assert out["success"] is False and "refused" in out["error"]
@@ -95,7 +95,7 @@ def test_apply_skill_pending_itself_refuses_wrong_digest(env):
 
 
 def test_approve_all_does_not_apply_batches(env):
-    smt, wa, home, handle = env
+    _smt, wa, home, handle = env
     rec = _stage(env)
     out = handle(wa.SKILLS, ["approve", "all"])
     assert "Approved 0" in out and "digest" in out, out

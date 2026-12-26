@@ -33,7 +33,7 @@ def _hook(home: Path, payload: dict, env: dict) -> tuple[int, dict]:
     full = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_", "SHARED_GUARD_"))}
     full.update({"HERMES_HOME": str(home), "SHARED_GUARD_LOG": str(home / "guard.log"), "SHARED_GUARD_YAML_PYTHON": sys.executable,
                  "HOME": str(home), "USERPROFILE": str(home), **env})
-    proc = subprocess.run([NODE, str(ADAPTER)], input=json.dumps(payload), capture_output=True, text=True, env=full, timeout=60)
+    proc = subprocess.run([NODE, str(ADAPTER)], input=json.dumps(payload), capture_output=True, text=True, env=full, timeout=60, check=False)
     return proc.returncode, json.loads(proc.stdout or "{}")
 
 

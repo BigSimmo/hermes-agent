@@ -14,7 +14,7 @@ import pytest_asyncio
 
 from agent import estop
 from agent import owner_approval_intake as oai
-from tests.agent.test_owner_approval_intake import (  # noqa: F401  (intake_env is a fixture)
+from tests.agent.test_owner_approval_intake import (
     OWNER_ID, _pending, _read_store, _tg_update, intake_env, requires_ai_rules)
 from tests.waiting import async_wait_until
 
@@ -22,7 +22,7 @@ pytestmark = [pytest.mark.asyncio, requires_ai_rules]
 
 
 @pytest_asyncio.fixture
-async def chat(monkeypatch, intake_env):  # noqa: F811
+async def chat(monkeypatch, intake_env):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.base import SendResult
     from gateway.platforms.event import MessageEvent
@@ -82,7 +82,7 @@ async def chat(monkeypatch, intake_env):  # noqa: F811
         await async_wait_until(ready.is_set, what="the running agent")
 
     def ask(**kw):
-        asked = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)).isoformat()
+        asked = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)).isoformat()
         store.register(_pending(asked_at=asked, **kw))
 
     yield SimpleNamespace(say=say, work=work, ask=ask, sent=sent, seen=seen, interrupts=interrupts, runner=runner, env=intake_env)

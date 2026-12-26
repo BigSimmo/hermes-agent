@@ -469,6 +469,9 @@ select = [
 "apps/desktop/electron/fixtures/**" = ["TID251"]
 "pm/**" = ["TID251"]
 "tests/pm/**" = ["TID251"]
+# Byte-identical vendored copy, sha256-pinned in tests/agent/test_outbound_guard.py: it cannot
+# be edited here, so only the style rules it trips are off, and only for this one file.
+"agent/vendor/ai_rules/patient_filter.py" = ["FURB167", "PLE2515", "PLR1730", "RUF023"]
 
 [lint.mccabe]
 max-complexity = 20

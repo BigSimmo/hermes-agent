@@ -528,6 +528,8 @@ def test_update_git_plumbing_spawns_hide_console_window(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         captured.append((list(cmd), kwargs))
+        if cmd[-1] == "--version":
+            return _Completed(stdout="git version 2.50.0.windows.1\n")
         return _Completed(stdout="main\nabc123\n", returncode=0)
 
     monkeypatch.setattr(update_cmd_git, "windows_hide_flags", lambda: _CREATE_NO_WINDOW)

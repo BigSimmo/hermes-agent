@@ -138,5 +138,7 @@ def test_git_lookup_requires_a_healthy_install_even_without_git_core(monkeypatch
     monkeypatch.setattr(Path, 'exists', lambda path: path == launcher)
     with patch('hermes_cli.update_custody.run_git', return_value=subprocess.CompletedProcess([], 1, '', 'failed')):
         assert git._locate_real_git() is None
+    with patch('hermes_cli.update_custody.run_git', return_value=subprocess.CompletedProcess([], 0, 'not Git', '')):
+        assert git._locate_real_git() is None
     with patch('hermes_cli.update_custody.run_git', return_value=TestGitTrampolineSelfHeal._fake_run_healthy([])):
         assert git._locate_real_git() == launcher

@@ -36,7 +36,7 @@ GROUP_CHAT_ID = "-1001234567890"
 PAPERCLIP_URL = "https://paperclip.example.invalid"
 HUB_URL = "https://hub.example.invalid"
 
-NOW = dt.datetime(2026, 12, 19, 10, 30, 0, tzinfo=dt.timezone.utc)
+NOW = dt.datetime(2026, 12, 19, 10, 30, 0, tzinfo=dt.UTC)
 ASKED_AT = (NOW - dt.timedelta(minutes=2)).isoformat()
 SENT_EPOCH = int((NOW - dt.timedelta(minutes=1)).timestamp())
 
@@ -268,7 +268,7 @@ def test_build_channel_event_maps_raw_telegram_update_fields():
     assert ev.chat_type == "private"
     assert ev.message_id == "77"
     assert ev.text == "yes, proceed"
-    assert ev.sent_at == dt.datetime.fromtimestamp(SENT_EPOCH, tz=dt.timezone.utc).isoformat()
+    assert ev.sent_at == dt.datetime.fromtimestamp(SENT_EPOCH, tz=dt.UTC).isoformat()
     assert ev.forwarded is True
     assert ev.via_bot is True
     assert ev.edited is True
@@ -286,7 +286,7 @@ def test_build_channel_event_handles_ptb_message_object():
         message_id=88,
         from_user=SimpleNamespace(id=int(OWNER_ID), is_bot=False),
         chat=SimpleNamespace(id=int(OWNER_ID), type=FakeChatType.PRIVATE),
-        date=dt.datetime.fromtimestamp(SENT_EPOCH, tz=dt.timezone.utc),
+        date=dt.datetime.fromtimestamp(SENT_EPOCH, tz=dt.UTC),
         text="yes, restart it",
         forward_origin=None,
         forward_from=None,
@@ -883,7 +883,7 @@ def test_register_from_approval_prompt_hard_risk_sets_hard_line():
 # 7. PR 7 review fixes: register after confirmed send, short yes/no only, issue_id required
 # ---------------------------------------------------------------------------
 
-import concurrent.futures as _cf  # noqa: E402
+import concurrent.futures as _cf
 
 
 class _SendResult:
@@ -925,7 +925,7 @@ def _runner(adapter, monkeypatch, store, *, enabled=True):
         import asyncio
         try:
             fut.set_result(asyncio.run(coro))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             fut.set_exception(exc)
         return fut
 
@@ -1037,7 +1037,7 @@ def test_hook_registered_request_checks_the_live_gateway_approval(monkeypatch, c
     live = [dict(_DATA)]
     monkeypatch.setattr(ta, "list_gateway_approvals", lambda sk: [dict(d) for d in live] if sk == "sk" else [])
     r._render_approval_sync(dict(_DATA))
-    (req,) = store.list_pending()
+    (_req,) = store.list_pending()
     if change == "gone":
         live.clear()
     elif change:
@@ -1143,7 +1143,7 @@ def _ask(monkeypatch, env, **data):
 
 
 def _answer(env, store, text, *, message_id, reply_to="555"):
-    now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)
+    now = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=30)
     update = _tg_update(text=text, message_id=message_id, date=int(now.timestamp()) - 5,
                         reply_to_message={"message_id": int(reply_to)} if reply_to else None)
     return oai.handle_chat_update(update, store, config=env.make_config(), http_post=env.http_post, now=now), now
@@ -1261,10 +1261,10 @@ def test_typing_the_command_passes_none_of_the_other_checks(intake_env, monkeypa
     _, store = _ask(monkeypatch, intake_env, command="rm -rf /srv/old", description="delete in root path", risk="hard_line")
     out, _ = _answer(intake_env, store, "yes, rm -rf /srv/old", message_id=87, reply_to="554")
     assert out is None or out.status == "declined"
-    other = _tg_update(text="yes, rm -rf /srv/old", message_id=88, from_id="1000009", date=int(dt.datetime.now(dt.timezone.utc).timestamp()) + 5,
+    other = _tg_update(text="yes, rm -rf /srv/old", message_id=88, from_id="1000009", date=int(dt.datetime.now(dt.UTC).timestamp()) + 5,
                        reply_to_message={"message_id": 555})
     out = oai.handle_chat_update(other, store, config=intake_env.make_config(), http_post=intake_env.http_post,
-                                 now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=10))
+                                 now=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=10))
     assert out is None or out.status == "declined"
     _, store = _ask(monkeypatch, intake_env, command="made-up-tool resume agent", description="x", risk="hard_line")
     out, _ = _answer(intake_env, store, "yes, made-up-tool resume agent", message_id=89)
@@ -1371,7 +1371,7 @@ def _shown_words(reply_text):
     from plugins.platforms.telegram.adapter import TelegramAdapter
     sent = TelegramAdapter.format_message(TelegramAdapter.__new__(TelegramAdapter), reply_text)
     assert len(sent.encode("utf-16-le")) // 2 <= TelegramAdapter.MAX_MESSAGE_LENGTH
-    block = re.search(r"```\n(.*)\n```", sent, re.S)
+    block = re.search(r"```\n(.*)\n```", sent, re.DOTALL)
     return re.sub(r"\\([\\`])", r"\1", block.group(1)) if block else None
 
 
@@ -1698,7 +1698,7 @@ async def test_gateway_tells_the_owner_what_was_cancelled(intake_env):
 
 @requires_ai_rules
 def test_a_fault_is_told_once_in_ordinary_chat_and_each_time_while_a_yes_may_be_live(intake_env):
-    say, store = _approved(intake_env)
+    say, _store = _approved(intake_env)
     good = intake_env.store_path.read_bytes()
     intake_env.store_path.write_bytes(good + b"{oops\n")
     assert [say("no", n).code for n in (60, 61)] == ["withdrawal-failed"] * 2

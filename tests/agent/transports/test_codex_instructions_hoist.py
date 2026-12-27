@@ -15,7 +15,7 @@ SYSTEM = "You are Hermes. Stable system prompt."
 
 @pytest.fixture
 def transport():
-    import agent.transports.codex  # noqa: F401  (registers the transport)
+    import agent.transports.codex
     return get_transport("codex_responses")
 
 

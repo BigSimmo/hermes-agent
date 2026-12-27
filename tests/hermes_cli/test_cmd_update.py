@@ -127,3 +127,18 @@ class TestGitTrampolineSelfHeal:
         assert candidates[1] == (
             profile_home / "git" / "mingw64" / "libexec" / "git-core" / "git.exe"
         )
+
+
+def test_git_lookup_requires_a_healthy_install_even_without_git_core(monkeypatch):
+    from pathlib import Path
+    from hermes_cli import update_cmd_git as git
+
+    monkeypatch.setattr(git, '_portable_git_candidates', list)
+    launcher = Path(r'C:\Program Files') / 'Git' / 'bin' / 'git.exe'
+    monkeypatch.setattr(Path, 'exists', lambda path: path == launcher)
+    with patch('hermes_cli.update_custody.run_git', return_value=subprocess.CompletedProcess([], 1, '', 'failed')):
+        assert git._locate_real_git() is None
+    with patch('hermes_cli.update_custody.run_git', return_value=subprocess.CompletedProcess([], 0, 'not Git', '')):
+        assert git._locate_real_git() is None
+    with patch('hermes_cli.update_custody.run_git', return_value=TestGitTrampolineSelfHeal._fake_run_healthy([])):
+        assert git._locate_real_git() == launcher

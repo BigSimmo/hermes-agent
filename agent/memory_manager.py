@@ -189,7 +189,7 @@ def _screen_for_supermemory(hook: str, payload: Any, providers: list[MemoryProvi
         for provider in sm_providers:
             logger.warning("Memory provider '%s' %s refused (%s)", provider.name, hook, exc.reason)
         return False, None
-    except Exception:  # noqa: BLE001 - strict Supermemory dispatch must fail closed
+    except Exception:
         for provider in sm_providers:
             logger.warning("Memory provider '%s' %s refused (patient_filter_error)", provider.name, hook)
         return False, None

@@ -58,7 +58,7 @@ def _strict_yaml_load(text: str) -> Any:
     from ruamel.yaml import YAML
     from ruamel.yaml.events import AliasEvent
 
-    def parser() -> "YAML":
+    def parser() -> YAML:
         y = YAML(typ="safe", pure=True)
         y.version = (1, 1)
         return y
@@ -78,7 +78,7 @@ def remote_ask_configured(config_path: Optional[Path] = None) -> bool:
         if config_path is None:
             from hermes_constants import get_hermes_home
             config_path = get_hermes_home() / "config.yaml"
-        text = config_path.read_text(encoding="utf-8-sig")
+        text = config_path.read_text(encoding="utf-8-sig")  # config-reader: ok — raw text needed to warn about a leftover key
         if len(text) > 512 * 1024:
             return False
         doc = _strict_yaml_load(text)
@@ -87,7 +87,7 @@ def remote_ask_configured(config_path: Optional[Path] = None) -> bool:
     except Exception:
         # Unparseable config: fall back to a plain text check so a leftover key still gets its warning.
         try:
-            return "remote_ask" in config_path.read_text(encoding="utf-8-sig")
+            return "remote_ask" in config_path.read_text(encoding="utf-8-sig")  # config-reader: ok — raw text needed to warn about a leftover key
         except Exception:
             return False
 
@@ -150,7 +150,7 @@ def _expired(record: dict, now: float) -> bool:
         return False
     try:
         from datetime import datetime
-        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() <= now
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() <= now  # noqa: FURB162 - the fix would change how odd stamps parse
     except ValueError:
         return True
 
@@ -158,14 +158,14 @@ def _expired(record: dict, now: float) -> bool:
 def write_attestation(nonce: str, *, pid: Optional[int] = None, directory: Optional[Path] = None,
                       now: Optional[float] = None) -> Path:
     """Add this process to the attestation file (other live launchers' records are kept, expired ones dropped)."""
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
     path = (directory or run_dir()) / ATTESTATION_FILE
     stamp = time.time() if now is None else now
     pid = os.getpid() if pid is None else pid
     with _sessions_lock(path):
         kept = [r for r in _read_sessions(path) if r.get("pid") != pid and not _expired(r, stamp)]
         kept.append({"pid": pid, "nonce": nonce,
-                     "expires_at": datetime.fromtimestamp(stamp + ATTESTATION_TTL_S, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+                     "expires_at": datetime.fromtimestamp(stamp + ATTESTATION_TTL_S, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")})
         _atomic_write(path, json.dumps({"version": 1, "sessions": kept}, indent=2) + "\n")
     return path
 

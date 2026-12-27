@@ -12,7 +12,7 @@ SERVICES = ROOT / "docker" / "s6-rc.d"
 
 def run(script, env):
     return subprocess.run(["sh", str(script)], env={"PATH": "/usr/bin:/bin", **env},
-                          capture_output=True, text=True, timeout=10)
+                          capture_output=True, text=True, timeout=10, check=False)
 
 
 @pytest.mark.parametrize("service", ["hermes-text", "hermes-tunnel"])
@@ -54,7 +54,7 @@ def test_endpoint_is_loopback_and_files_are_vendored_unchanged():
 
 def test_misconfigured_run_stays_down_even_when_switched_on():
     finish = SERVICES / "hermes-text" / "finish"
-    result = subprocess.run(["sh", str(finish), "125"], env={"PATH": "/usr/bin:/bin", "HERMES_TEXT": "1"}, timeout=10)
+    result = subprocess.run(["sh", str(finish), "125"], env={"PATH": "/usr/bin:/bin", "HERMES_TEXT": "1"}, timeout=10, check=False)
     assert result.returncode == 125
 
 

@@ -175,8 +175,11 @@ async def probe(peer):
                 queued.update(message_id='relay-4', text='QUEUED_AFTER_BLOCK')
                 await connector_ws.send(json.dumps({'type': 'inbound', 'event': queued}) + '\n')
                 try:
-                    await async_wait_until(lambda: any(r['request_id'] == 'relay-4' for r in list_session_admissions(
-                        authority.db, session_id=sid, pending_only=False)), timeout=5, what='relay-4 admitted')
+                    def queued_after_block():
+                        pending = list_session_admissions(authority.db, session_id=sid)
+                        return any(r['request_id'] == 'relay-4' and r['status'] == 'queued' for r in pending)
+
+                    await async_wait_until(queued_after_block, timeout=5, what='relay-4 queued while relay-3 is busy')
                     assert not adapter._pending_messages
                 finally:
                     peer.release.set()
@@ -273,7 +276,10 @@ def main():
     os.environ.update(OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     Path(os.environ['HERMES_HOME'], 'config.yaml').write_text(
         f'model:\n  default: local-wire-stub\n  provider: custom\n  base_url: {url}\n'
-        'streaming:\n  enabled: false\nauxiliary:\n  title_generation:\n    enabled: false\n')
+        'streaming:\n  enabled: false\nauxiliary:\n  title_generation:\n    enabled: false\n'
+        # This fixture proves durable FIFO admission while the first turn is live.
+        # In interrupt mode a redirect can consume relay-4 without a queued row.
+        'display:\n  busy_input_mode: queue\n')
     try:
         asyncio.run(probe(peer))
     finally:

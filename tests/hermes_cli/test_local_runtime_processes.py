@@ -174,7 +174,10 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
 
     def assign(job, proc):
         children.append(proc)
-        assert psutil.Process(proc.pid).status() == psutil.STATUS_STOPPED
+        child = psutil.Process(proc.pid)
+        # ARM64 can initially report a suspended process as running. Keep the
+        # marker and kernel assertions and require suspension before assignment.
+        assert _wait(lambda: child.status() == psutil.STATUS_STOPPED, timeout=2), (child.cmdline(), child.threads())
         assert not marker.exists()
         # Query the actual kernel object, not implementation source/constants.
         limits = processes._ExtendedLimits()

@@ -65,7 +65,7 @@ def _load(path: str) -> Any:
                 if not callable(getattr(module, "redact_object_patient_data", None)):
                     raise ImportError("patient filter has no redact_object_patient_data")
                 _cache[path] = module
-            except Exception as exc:  # noqa: BLE001 - any failure must fail closed
+            except Exception as exc:
                 _cache[path] = exc
         return _cache[path]
 
@@ -194,7 +194,7 @@ def _call_check_object(check_obj: Any, target: Any, tier: str) -> dict[str, Any]
             chk = check_obj(target, tier=tier)
         except TypeError:
             chk = check_obj(target)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
     if not isinstance(chk, dict) or not isinstance(chk.get("blocked"), bool):
         return None
@@ -213,7 +213,7 @@ def mask_patient_details(text: str, *, require_filter: bool = False) -> str:
         return UNAVAILABLE
     try:
         result = module.redact_object_patient_data(text)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return UNAVAILABLE
     if not isinstance(result, dict) or not isinstance(result.get("blocked"), bool):
         return UNAVAILABLE
@@ -261,7 +261,7 @@ def screen_structured_patient_data(
     screen_input: Any = {"payload": value, "keys": key_texts} if wrapped else value
     try:
         res = module.redact_object_patient_data(screen_input)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return _fail("patient_filter_error", UNAVAILABLE)
     if not isinstance(res, dict) or not isinstance(res.get("blocked"), bool):
         return _fail("invalid_filter_result", UNAVAILABLE)
@@ -295,7 +295,7 @@ def screen_structured_patient_data(
         else:
             try:
                 res_no_keys = module.redact_object_patient_data(value)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return _fail("patient_filter_error", UNAVAILABLE)
             if (
                 not isinstance(res_no_keys, dict)
@@ -429,5 +429,5 @@ def check_messages_for_patient_data(messages: Any) -> tuple[bool, str]:
         if res["blocked"] or res["changed"]:
             return True, "patient_data_detected"
         return False, "ok"
-    except Exception:  # noqa: BLE001 - fail closed on filter errors
+    except Exception:
         return True, "patient_filter_error"

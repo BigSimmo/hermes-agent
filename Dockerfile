@@ -477,8 +477,9 @@ RUN set -eu; chmod 0755 /opt/switchboard; \
         case "${TARGETARCH:-amd64}" in amd64) cf_arch=amd64 ;; arm64) cf_arch=arm64 ;; *) exit 1 ;; esac; \
         curl -fsSL --retry 3 -o /tmp/cloudflared \
             "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${cf_arch}"; \
-        printf '%s  %s\n' "${CLOUDFLARED_SHA256}" /tmp/cloudflared | sha256sum -c -; \
-        install -o root -g root -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared; rm -f /tmp/cloudflared; \
+        printf '%s  %s\n' "${CLOUDFLARED_SHA256}" /tmp/cloudflared > /tmp/cloudflared.sha256; \
+        sha256sum -c /tmp/cloudflared.sha256; \
+        install -o root -g root -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared; rm -f /tmp/cloudflared /tmp/cloudflared.sha256; \
     fi
 
 # stage2-hook handles UID/GID remap, volume chown, config seeding,

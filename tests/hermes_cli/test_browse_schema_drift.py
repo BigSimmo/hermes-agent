@@ -508,7 +508,7 @@ def test_gateway_boot_waits_while_the_holder_has_not_published_its_record(tmp_pa
 
 
 _SLOW_BROWSE = r'''
-import json, os, sqlite3, sys, time
+import json, os, sqlite3, sys, time, traceback
 from pathlib import Path
 import hermes_cli.sqlite_safe_read as ssr
 from fastapi import HTTPException
@@ -557,6 +557,7 @@ try:
     _open_session_db_at_path(Path(sys.argv[1]), read_only=True).close()
     print("RESULT 200", time.monotonic() - started, flush=True)
 except HTTPException as exc:
+    traceback.print_exception(exc.__cause__)  # shown when the parent's assertions fail
     print("RESULT", exc.status_code, time.monotonic() - started, exc.detail, flush=True)
 '''
 
@@ -599,7 +600,7 @@ def test_slow_browse_reconcile_gives_up_inside_its_budget_and_boot_waits_it_out(
     assert status == "503", out
     assert float(elapsed) < budget_s + 2, out
     detail = " ".join(detail)
-    assert "nothing was changed" in detail
+    assert "nothing was changed" in detail, out
     assert "`hermes -p scribe sessions repair`" in detail and "gateway" not in detail.lower()
     assert _file_state(path) == before
     assert "last_read_at" not in _session_columns(path)
@@ -1009,3 +1010,22 @@ def test_every_raw_schema_catch_up_handles_an_old_indexed_column(tmp_path):
         assert not conn.in_transaction
     assert "last_read_at" in _session_columns(path)
     assert hasattr(hermes_state_schema, "apply_declared_schema")
+
+
+def test_budget_interrupt_during_begin_is_a_retryable_timeout(tmp_path, monkeypatch):
+    import hermes_state_reconcile as reconcile
+
+    path = _lagging_store_with_history(_profile_home(tmp_path), rows=10)
+    before = _file_state(path)
+    budget = reconcile._Budget(3)
+
+    def arm(conn):
+        def interrupt():
+            budget.expired = True
+            return 1
+        conn.set_progress_handler(interrupt, 1)
+
+    monkeypatch.setattr(budget, 'arm', arm)
+    with pytest.raises(reconcile.BrowseBudgetExceeded):
+        reconcile._apply_additive_schema(path, budget)
+    assert _file_state(path) == before

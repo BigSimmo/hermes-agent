@@ -116,7 +116,7 @@ def run_answer(text, python=PYTHON, script=ANSWER_SCRIPT, timeout=ANSWER_TIMEOUT
     try:
         done = subprocess.run(
             [python, "-I", "-B", "-X", "utf8", script], input=text.encode(), capture_output=True,
-            timeout=timeout, cwd="/", env={"PATH": "/usr/bin:/bin", "HOME": HERMES_HOME, "HERMES_HOME": HERMES_HOME},
+            check=False, timeout=timeout, cwd="/", env={"PATH": "/usr/bin:/bin", "HOME": HERMES_HOME, "HERMES_HOME": HERMES_HOME},
         )
     except subprocess.TimeoutExpired:
         return 502, None

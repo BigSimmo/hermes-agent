@@ -31,7 +31,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional
-from datetime import UTC
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +158,7 @@ def _expired(record: dict, now: float) -> bool:
 def write_attestation(nonce: str, *, pid: Optional[int] = None, directory: Optional[Path] = None,
                       now: Optional[float] = None) -> Path:
     """Add this process to the attestation file (other live launchers' records are kept, expired ones dropped)."""
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
     path = (directory or run_dir()) / ATTESTATION_FILE
     stamp = time.time() if now is None else now
     pid = os.getpid() if pid is None else pid

@@ -379,7 +379,11 @@ def _default_filter_path() -> str:
     if env_path:
         return env_path
     from pathlib import Path
-    for cand in (Path.home() / "ai-rules" / "patient_filter.py", Path(r"C:\Users\joshs\ai-rules\patient_filter.py")):
+    for cand in (
+        Path.home() / "ai-rules" / "patient_filter.py",
+        Path(r"C:\Users\joshs\ai-rules\patient_filter.py"),
+        Path(__file__).resolve().parent / "vendor" / "ai_rules" / "patient_filter.py",
+    ):
         if cand.is_file():
             return str(cand)
     return ""

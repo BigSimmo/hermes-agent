@@ -1010,3 +1010,22 @@ def test_every_raw_schema_catch_up_handles_an_old_indexed_column(tmp_path):
         assert not conn.in_transaction
     assert "last_read_at" in _session_columns(path)
     assert hasattr(hermes_state_schema, "apply_declared_schema")
+
+
+def test_budget_interrupt_during_begin_is_a_retryable_timeout(tmp_path, monkeypatch):
+    import hermes_state_reconcile as reconcile
+
+    path = _lagging_store_with_history(_profile_home(tmp_path), rows=10)
+    before = _file_state(path)
+    budget = reconcile._Budget(3)
+
+    def arm(conn):
+        def interrupt():
+            budget.expired = True
+            return 1
+        conn.set_progress_handler(interrupt, 1)
+
+    monkeypatch.setattr(budget, 'arm', arm)
+    with pytest.raises(reconcile.BrowseBudgetExceeded):
+        reconcile._apply_additive_schema(path, budget)
+    assert _file_state(path) == before

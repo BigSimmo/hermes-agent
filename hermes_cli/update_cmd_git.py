@@ -582,7 +582,9 @@ def _probe_fork_bomb(argv: list) -> Optional[bool]:
         result = run_git(argv, ["--version"], timeout=15, **_GIT_TEXT_KW)
     except Exception:
         return None
-    return "fork bomb" in ((result.stdout or "") + (result.stderr or "")).lower()
+    if "fork bomb" in ((result.stdout or "") + (result.stderr or "")).lower():
+        return True
+    return False if result.returncode == 0 and (result.stdout or "").lower().startswith("git version ") else None
 
 
 def _git_is_trampoline(git_cmd: list) -> bool:
@@ -622,11 +624,16 @@ def _locate_real_git() -> Optional[Path]:
     re-exec git-core, while the real binary at ``mingw64\\libexec\\git-core\\git.exe`` (≈4.4MB) works when
     invoked directly (#87876).
     """
+    roots = [Path(base) / "Git" for base in (r"C:\Program Files", r"C:\Program Files (x86)")]
     candidates = [
-        Path(base) / "Git" / arch / "libexec" / "git-core" / "git.exe"
-        for base in (r"C:\Program Files", r"C:\Program Files (x86)")
-        for arch in ("clangarm64", "mingw64", "mingw32")
+        root / arch / subdir / "git.exe"
+        for root in roots
+        for arch in ("clangarm64", "mingw64", "ucrt64", "mingw32")
+        for subdir in ("libexec/git-core", "bin")
     ] + _portable_git_candidates()
+    # Some Git distributions omit a separate git-core executable. Accept the
+    # standard launcher only if that exact path passes the version probe.
+    candidates.extend(root / "bin" / "git.exe" for root in roots)
     return next((c for c in candidates if c.exists() and _probe_fork_bomb([str(c)]) is False), None)
 
 

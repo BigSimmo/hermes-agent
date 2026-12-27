@@ -133,6 +133,35 @@ def test_stream_guard_cross_chunk_masked_phi_closes_and_withholds():
     assert "1234567" not in second and "7654321" not in second
 
 
+def test_stream_guard_masked_tail_catches_second_patient_umrn_and_trailing_digit():
+    other = "Ja" + "ne Do" + "e"
+    for head, tail, leaked in (
+        (f"Patient {NAME} UMRN 1234567 and {other} UMRN ", "7654321", "7654321"),
+        (f"Patient {NAME} UMRN 1234567 and {other} ", "UMRN 7654321", "7654321"),
+        (f"Patient {NAME} UMRN 123456", "7", "7"),
+    ):
+        g = StreamGuard()
+        first = g.feed(head)
+        second = g.feed(tail)
+        assert "[patient details removed]" in first
+        assert second == WITHHELD_NOTICE
+        assert g.closed is True
+        assert g.feed("trailing") == ""
+        assert leaked not in second
+
+
+def test_stream_guard_masked_tail_allows_clean_followup_and_self_contained_phi():
+    other = "Ja" + "ne Do" + "e"
+    g = StreamGuard()
+    first = g.feed(f"Ward note: {NAME} UMRN 1234567. ")
+    mid = g.feed("Still open. ")
+    third = g.feed(f"{other} UMRN 7654321.")
+    assert first == "Ward note: [patient details removed] [patient details removed]. "
+    assert mid == "Still open. "
+    assert third == "[patient details removed] [patient details removed]."
+    assert g.closed is False
+
+
 # --- Telegram adapter ---------------------------------------------------------------------------------
 
 

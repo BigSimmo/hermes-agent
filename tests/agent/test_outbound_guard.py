@@ -110,6 +110,29 @@ def test_stream_guard_clean_stream_flows():
     assert [g.feed(c) for c in ("Hello ", "there, ", "ward.")] == ["Hello ", "there, ", "ward."]
 
 
+def test_stream_guard_split_secret_with_masked_phi_closes_and_withholds():
+    g = StreamGuard()
+    first = g.feed("token=" + "sk-an")
+    secret_tail = "t-api03-" + "ABCDEFGHIJKLMNOPQRSTUVWX" + "1234567890"
+    second = g.feed(f"{secret_tail} {NAME} UMRN 1234567")
+    assert first == "token=sk-an"
+    assert second == WITHHELD_NOTICE
+    assert g.closed is True
+    assert g.feed("trailing") == ""
+    assert "ABCDEFGHIJKLMNOPQRSTUVWX" not in second
+
+
+def test_stream_guard_cross_chunk_masked_phi_closes_and_withholds():
+    g = StreamGuard()
+    first = g.feed("Patient Jo" + "hn ")
+    second = g.feed("Sm" + "ith UMRN 1234567 and Ja" + "ne Do" + "e UMRN 7654321")
+    assert first == "Patient John "
+    assert second == WITHHELD_NOTICE
+    assert g.closed is True
+    assert g.feed("trailing") == ""
+    assert "1234567" not in second and "7654321" not in second
+
+
 # --- Telegram adapter ---------------------------------------------------------------------------------
 
 

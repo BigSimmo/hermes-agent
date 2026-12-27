@@ -183,10 +183,7 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
         "claude-3-5-haiku-20241022": ("0.80", "4.00", "0.08", "1.00"),
         "claude-3-haiku-20240307": ("0.25", "1.25", "0.03", "0.30"),
     }),
-    # Fast mode is a separate model id at a 2x premium.
-    ("anthropic", "https://openrouter.ai/anthropic/claude-opus-4.8-fast", "anthropic-pricing-2026-05", {
-        "claude-opus-4-8-fast": ("10.00", "50.00", "1.00", "12.50"),
-    }),
+    # claude-opus-4-8-fast (2x fast mode) retired 2026-11-30; removed from active snapshots.
     # Claude Sonnet 5: introductory $2/$10 through 2026-08-31, then $3/$15
     # (matching Sonnet 4.6). Update this entry when the intro window closes.
     ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-06-intro", {

@@ -110,13 +110,18 @@ class StreamGuard:
         combined = guard_text(self._tail + chunk, path=self.path)
         if safe != chunk or combined != self._tail + chunk:
             # Masked or withheld on its own, or only restricted once joined to earlier chunks.
-            if safe == chunk:
+            # Close and withhold if the joined stream is withheld or if joining the tail with
+            # the individually-masked chunk still reveals a cross-chunk hit.
+            if (
+                safe == chunk
+                or safe == WITHHELD_NOTICE
+                or combined == WITHHELD_NOTICE
+                or combined != self._tail + safe
+                or guard_text(self._tail + safe, path=self.path) != self._tail + safe
+            ):
                 self.closed = True
                 return WITHHELD_NOTICE
-            if safe == WITHHELD_NOTICE:
-                self.closed = True
-            else:
-                self._tail = (self._tail + safe)[-self.window:]
+            self._tail = (self._tail + safe)[-self.window:]
             return safe
         self._tail = (self._tail + chunk)[-self.window:]
         return chunk

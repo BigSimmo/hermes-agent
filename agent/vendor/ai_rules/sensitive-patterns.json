@@ -218,7 +218,7 @@
   "browser_and_secret_shell_guards": {
     "cdp_port_9222_regex": "(?:--remote-debugging-port(?:=|\\s+|:)[\"']?9222\\b|(?:https?|wss?)://(?:localhost|127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|0\\.0\\.0\\.0|\\[::1?\\]):9222(?:[/?#\\s\"']|$)|(?:localhost|127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|0\\.0\\.0\\.0|\\[::1?\\]):9222\\b)",
     "personal_browser_profiles_regex": "(?:Google[\\\\/]+Chrome(?:\\s+(?:Beta|Dev|Canary|SxS))?[\\\\/]+(?:User(?:\\\\?\\s*|_)Data|USERDA~\\d)|Microsoft[\\\\/]+Edge(?:\\s+(?:Beta|Dev|Canary|SxS))?[\\\\/]+(?:User(?:\\\\?\\s*|_)Data|USERDA~\\d)|Mozilla[\\\\/]+Firefox[\\\\/]+Profiles)",
-    "onepassword_cli_secret_regex": "(?:^|[\\s;&|(`\"'={])(?:\"(?:[^\"\\r\\n]*[\\\\/])?op(?:\\.exe)?\"|'(?:[^'\\r\\n]*[\\\\/])?op(?:\\.exe)?'|(?:[A-Za-z]:[\\\\/][^\\s\"'`]*[\\\\/])?op(?:\\.exe)?[\"']?)\\s+(?:(?:--?[A-Za-z0-9_-]+(?:=[^\\s]+|\\s+[^\\s-]+)?\\s+)*)(?:read|inject|run|item\\s+get|document\\s+get)\\b"
+    "onepassword_cli_secret_regex": "(?:^|[\\s;&|(`\"'={])(?:\"(?:[^\"\\r\\n]*[\\\\/])?op(?:\\.exe)?\"|'(?:[^'\\r\\n]*[\\\\/])?op(?:\\.exe)?'|(?:[A-Za-z]:[\\\\/][^\\s\"'`]*[\\\\/])?op(?:\\.exe)?[\"']?)\\s+(?:(?:--?[A-Za-z0-9_][A-Za-z0-9_-]*(?:=[^\\s]+|\\s+[^\\s-][^\\s]*)?\\s+)*)(?:read|inject|run|item\\s+get|document\\s+get)\\b"
   },
   "memory_policy": {
     "excluded_default_coding_namespaces": [

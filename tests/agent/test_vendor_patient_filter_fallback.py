@@ -14,6 +14,9 @@ Covers:
 from __future__ import annotations
 
 import hashlib
+import logging
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -143,3 +146,77 @@ def test_supermemory_require_filter_and_default_mask_unchanged_when_env_unset(en
             raise_on_refusal=True,
         )
     assert excinfo.value.reason == "patient_filter_unavailable"
+
+
+def _overlap_probe():
+    """A stand-in filter module that raises, as the real one can, when two threads are inside it at once."""
+    busy = threading.Lock()
+
+    class Probe:
+        @staticmethod
+        def _enter(value):
+            if not busy.acquire(blocking=False):
+                raise KeyError(("names", str(value)))
+            try:
+                time.sleep(0.005)
+            finally:
+                busy.release()
+
+        @classmethod
+        def redact_object_patient_data(cls, value):
+            cls._enter(value)
+            return {"blocked": False, "changed": False, "value": value}
+
+        @classmethod
+        def check_object_patient_data(cls, value, tier=None):
+            cls._enter(value)
+            return {"blocked": False, "reasons": []}
+
+    return Probe
+
+
+@pytest.mark.parametrize("surface", ["outbound", "memory", "structured", "minimax"])
+def test_filter_calls_never_overlap_between_threads(surface, monkeypatch):
+    probe = _overlap_probe()
+    monkeypatch.setattr(outbound_guard, "_load", lambda path: probe)
+    monkeypatch.setattr(mpf, "_load", lambda path: probe)
+    monkeypatch.setenv(mpf.ENV_VAR, "probe")
+    call, expected = {
+        "outbound": (lambda: outbound_guard.guard_text(SYNTH_CLEAN), SYNTH_CLEAN),
+        "memory": (lambda: mpf.mask_patient_details(SYNTH_CLEAN), SYNTH_CLEAN),
+        "structured": (
+            lambda: mpf.screen_structured_patient_data({"note": SYNTH_CLEAN}, require_filter=True),
+            {"note": SYNTH_CLEAN},
+        ),
+        "minimax": (
+            lambda: mpf.check_messages_for_patient_data([{"role": "user", "content": SYNTH_CLEAN}]),
+            (False, "ok"),
+        ),
+    }[surface]
+    results = []
+    start = threading.Barrier(6)
+
+    def worker():
+        start.wait(timeout=10)
+        results.extend(call() for _ in range(5))
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert results == [expected] * 30
+
+
+def test_filter_error_never_puts_the_text_in_the_log(monkeypatch, caplog):
+    class Raises:
+        @staticmethod
+        def redact_object_patient_data(value):
+            raise KeyError(("names", value))
+
+    monkeypatch.setattr(outbound_guard, "_load", lambda path: Raises)
+    with caplog.at_level(logging.DEBUG, logger=outbound_guard.logger.name):
+        assert outbound_guard.guard_text(SYNTH_PHI) == outbound_guard.WITHHELD_NOTICE
+    assert "KeyError" in caplog.text
+    assert SYNTH_NAME not in caplog.text
+    assert SYNTH_UMRN not in caplog.text

@@ -120,18 +120,16 @@ def main() -> int:
 
     writer = PdfWriter()
     overlay_cache: dict[tuple[float, float], object] = {}
-    for idx, page in enumerate(reader.pages, start=1):
+    for idx, source_page in enumerate(reader.pages, start=1):
+        # pypdf 7 only rewrites the content of a page that belongs to a writer,
+        # so attach the page first and stamp the writer's copy.
+        page = writer.add_page(source_page)
         if idx in pages:
             size = (float(page.mediabox.width), float(page.mediabox.height))
             if size not in overlay_cache:
                 overlay_pdf = PdfReader(io.BytesIO(build_overlay(args, *size)))
                 overlay_cache[size] = overlay_pdf.pages[0]
-            stamp = overlay_cache[size]
-            if args.under:
-                page.merge_page(stamp, over=False)
-            else:
-                page.merge_page(stamp)
-        writer.add_page(page)
+            page.merge_page(overlay_cache[size], over=not args.under)
     with open(args.output, "wb") as fh:
         writer.write(fh)
     print(json.dumps({"output": args.output, "stamped_pages": sorted(pages),

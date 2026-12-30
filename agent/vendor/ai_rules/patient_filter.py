@@ -1950,13 +1950,16 @@ def _as_leaf_text(value: Any) -> str | None:
     return None
 
 
-def _deep_leaf_text(value: Any) -> str:
-    """Everything under a too-deep value as plain text, walked with an explicit stack, capped at 1 MB (twin of deepLeafText)."""
+def _deep_leaf_text(value: Any, info: dict[str, bool] | None = None) -> str:
+    """Everything under a too-deep value as plain text, walked with an explicit stack (twin of deepLeafText). Every leaf
+    is read: a shallow object has no size cap, so a deep one gets none."""
     parts: list[str] = []
     size = 0
     stack = [value]
     seen_ids: set[int] = set()
-    while stack and size < 1_000_000:
+    if info is not None:
+        info['complete'] = True
+    while stack:
         v = stack.pop()
         if v is None:
             continue
@@ -2133,18 +2136,22 @@ _NAME_KEY_RE = re.compile(r'^(?:(?:patient|person|client|full|given|first|last|f
 
 
 def _map_strings(value: Any, fn, key: str = '', depth: int = 0) -> Any:
-    if depth > 64:
-        # Too deep to rewrite field by field: unchanged when its text holds nothing to mask, otherwise replaced by its
-        # masked text so the write still goes through (twin of mapStrings).
-        if not isinstance(value, (dict, list, tuple)):
-            return value
-        deep_text = _deep_leaf_text(value)
-        masked = fn(deep_text, key) if deep_text else deep_text
-        return value if masked == deep_text else masked
     if isinstance(value, str):
         return fn(value, key)
     if _as_leaf_text(value) is not None and _IDENTIFIER_KEY_RE.match(key or ''):
         return fn(_as_leaf_text(value), key)
+    if depth > 64:
+        # Too deep to rewrite field by field: unchanged when its text holds nothing to mask, otherwise replaced by its
+        # masked text so the write still goes through (twin of mapStrings). A scan cut short by the cap is never handed
+        # back as if it were the whole part: that part is masked whole.
+        if not isinstance(value, (dict, list, tuple)):
+            return value
+        info: dict[str, bool] = {}
+        deep_text = _deep_leaf_text(value, info)
+        masked = fn(deep_text, key) if deep_text else deep_text
+        if masked == deep_text:
+            return value
+        return masked if info.get('complete', True) else PATIENT_MASK
     if isinstance(value, (list, tuple)):
         return [_map_strings(v, fn, key, depth + 1) for v in value]
     if isinstance(value, dict):

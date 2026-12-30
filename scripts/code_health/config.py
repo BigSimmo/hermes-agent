@@ -38,7 +38,8 @@ METRIC_FIX = {
     " judged); fix the syntax, or report the measurer bug",
 }
 
-PY_EXCLUDE = ("website/*", "*/node_modules/*", "node_modules/*")
+# agent/vendor/ai_rules/patient_filter.py is a byte-identical sha256-pinned copy from BigSimmo/ai-rules (see ruff.toml).
+PY_EXCLUDE = ("website/*", "*/node_modules/*", "node_modules/*", "agent/vendor/ai_rules/patient_filter.py")
 TS_EXCLUDE = PY_EXCLUDE + ("*.d.ts", "*/dist/*", "*/build/*", "*/generated/*", "*.generated.ts")
 TESTS = ("tests/*", "*/tests/*", "tests-js/*", "*/conftest.py")
 # One-shot processes that serve a single profile (CI/release scripts, skill scripts run as a

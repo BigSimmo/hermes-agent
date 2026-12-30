@@ -26,6 +26,8 @@ WITHHELD_NOTICE = "[withheld: restricted data]"
 FILTER_PATH = Path(__file__).resolve().parent / "vendor" / "ai_rules" / "patient_filter.py"
 
 _lock = threading.Lock()
+# The vendored filter keeps a small unlocked result cache, so two threads inside it at once can raise.
+_filter_lock = threading.Lock()
 _cache: dict[str, Any] = {}  # path -> module, or the exception that stopped it loading
 
 
@@ -53,12 +55,14 @@ def _run_filter(value: Any) -> tuple[Any, bool]:
         module = _load(FILTER_PATH)
         if isinstance(module, Exception):
             return None, True
-        result = module.redact_object_patient_data(value)
+        with _filter_lock:
+            result = module.redact_object_patient_data(value)
         if result.get("blocked"):
             return None, True
         return result.get("value", value), False
-    except Exception:
-        logger.warning("outbound guard: filter raised; withholding", exc_info=True)
+    except Exception as exc:  # health: allow BLE001 -- fail-closed PHI boundary: never log traceback or message that could echo withheld text
+        # Type only: the message or traceback can hold the very text being withheld.
+        logger.warning("outbound guard: filter raised %s; withholding", type(exc).__name__)
         return None, True
 
 

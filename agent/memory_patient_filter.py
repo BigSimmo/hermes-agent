@@ -40,6 +40,8 @@ _IDENT_KEY_RE = re.compile(
 )
 
 _lock = threading.Lock()
+# The shared filter keeps a small unlocked result cache, so two threads inside it at once can raise.
+_filter_lock = threading.Lock()
 _cache: dict[str, Any] = {}  # path -> loaded module, or the exception that stopped it loading
 _MAX_SCREEN_DEPTH = 64
 _MAX_SCREEN_NODES = 20_000
@@ -190,10 +192,11 @@ def _restore_tuples(orig: Any, screened: Any) -> Any:
 
 def _call_check_object(check_obj: Any, target: Any, tier: str) -> dict[str, Any] | None:
     try:
-        try:
-            chk = check_obj(target, tier=tier)
-        except TypeError:
-            chk = check_obj(target)
+        with _filter_lock:
+            try:
+                chk = check_obj(target, tier=tier)
+            except TypeError:
+                chk = check_obj(target)
     except Exception:
         return None
     if not isinstance(chk, dict) or not isinstance(chk.get("blocked"), bool):
@@ -212,7 +215,8 @@ def mask_patient_details(text: str, *, require_filter: bool = False) -> str:
     if isinstance(module, Exception):
         return UNAVAILABLE
     try:
-        result = module.redact_object_patient_data(text)
+        with _filter_lock:
+            result = module.redact_object_patient_data(text)
     except Exception:
         return UNAVAILABLE
     if not isinstance(result, dict) or not isinstance(result.get("blocked"), bool):
@@ -260,7 +264,8 @@ def screen_structured_patient_data(
     wrapped = bool(key_texts)
     screen_input: Any = {"payload": value, "keys": key_texts} if wrapped else value
     try:
-        res = module.redact_object_patient_data(screen_input)
+        with _filter_lock:
+            res = module.redact_object_patient_data(screen_input)
     except Exception:
         return _fail("patient_filter_error", UNAVAILABLE)
     if not isinstance(res, dict) or not isinstance(res.get("blocked"), bool):
@@ -294,7 +299,8 @@ def screen_structured_patient_data(
                 return _fail("mapping_key_patient_data", mask)
         else:
             try:
-                res_no_keys = module.redact_object_patient_data(value)
+                with _filter_lock:
+                    res_no_keys = module.redact_object_patient_data(value)
             except Exception:
                 return _fail("patient_filter_error", UNAVAILABLE)
             if (
@@ -379,7 +385,11 @@ def _default_filter_path() -> str:
     if env_path:
         return env_path
     from pathlib import Path
-    for cand in (Path.home() / "ai-rules" / "patient_filter.py", Path(r"C:\Users\joshs\ai-rules\patient_filter.py")):
+    for cand in (
+        Path.home() / "ai-rules" / "patient_filter.py",
+        Path(r"C:\Users\joshs\ai-rules\patient_filter.py"),
+        Path(__file__).resolve().parent / "vendor" / "ai_rules" / "patient_filter.py",
+    ):
         if cand.is_file():
             return str(cand)
     return ""
@@ -412,14 +422,16 @@ def check_messages_for_patient_data(messages: Any) -> tuple[bool, str]:
         tier = getattr(module, "PATIENT_WRITE_TIER", "paperclip_write")
         check_obj = getattr(module, "check_object_patient_data", None)
         if callable(check_obj):
-            res = check_obj(messages, tier=tier)
+            with _filter_lock:
+                res = check_obj(messages, tier=tier)
             if not isinstance(res, dict) or not isinstance(res.get("blocked"), bool):
                 return True, "invalid_filter_result"
             if res["blocked"]:
                 reasons = [str(r) for r in (res.get("reasons") or []) if r]
                 return True, ",".join(reasons) or "patient_data_detected"
             return False, "ok"
-        res = module.redact_object_patient_data(str(messages))
+        with _filter_lock:
+            res = module.redact_object_patient_data(str(messages))
         if (
             not isinstance(res, dict)
             or not isinstance(res.get("blocked"), bool)

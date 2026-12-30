@@ -461,6 +461,12 @@ CORE_REASONS = {
     'passport': 'passport_number',
 }
 _CORE_NON_PATIENT_REASONS = frozenset(CORE_REASONS.values())
+# Josh, 30 Dec 2026: filters that only guard Josh's own details never stop an agent. A card, bank, tax file, passport or
+# Medicare number on its own is reported in 'notices' and passes. A Medicare number next to a likely person name is a
+# patient detail and still blocks. Secrets still block. Mirrors NOTICE_REASONS in ./patient-filter.mjs.
+NOTICE_REASONS = frozenset(
+    {CORE_REASONS['card'], CORE_REASONS['bank'], CORE_REASONS['tfn'], CORE_REASONS['passport'], CORE_REASONS['medicare']}
+)
 
 
 def core_filter_strict(env: Any = None) -> bool:
@@ -902,6 +908,7 @@ def describe_filter_reasons(reasons: list[str] | tuple[str, ...] = ()) -> str:
     """Plain words for a list of filter reasons, for refusal messages (mirrors describeFilterReasons)."""
     words = {
         'secret': 'a secret (password, key or token)',
+        'medicare_and_name': 'a Medicare number next to a name',
         'card_number': 'a card number',
         'bank_account': 'a bank account number',
         'tax_file_number': 'a tax file number',
@@ -930,6 +937,8 @@ def has_core_non_patient_reason(reasons: list[str] | tuple[str, ...] = ()) -> bo
 # guards writes). Mirrors PAPERCLIP_* in ./patient-filter.mjs.
 PAPERCLIP_WRITE_TIER = 'paperclip_write'
 _PAPERCLIP_REASON = 'paperclip_umrn_and_name'
+# A Medicare number next to a likely person name (30 Dec 2026). Every route, Colab included, holds it.
+MEDICARE_NAME_REASON = 'medicare_and_name'
 _PAPERCLIP_PROXIMITY_CHARS = 200
 
 
@@ -1040,6 +1049,8 @@ _PAPERCLIP_NAME_STOPLIST = frozenset(
         'Last First New Old All Our Your My We You And But Or For With From Not No Yes If When Then Is Are '
         # tech and task-ledger words
         'Paperclip Supabase Railway Cloudflare GitHub Notion Hermes Claude Codex Task Tasks Issue Issues '
+        # Josh's own tools, agents and product words: never a person's name (Josh, 30 Dec 2026: specific, not sensitive)
+        'Code Colab Pro Worker Hub Daily Switchboard Telegram Cloud Local Bot Copilot PsychSift Docling Zotero Gateway Desktop CLI Edge Estate Proxy Sidecar Runner Pipeline Library Server Portal Broker Notary Sweeper Watchdog Vault Drive Gmail Docs Sheets Wrangler Workers Fly Nous Ollama MiniMax Perplexity Firecrawl Composio Todoist Wispr Plaud Obsidian '
         'Project Projects Gemini Grok OpenClaw Supermemory Crosswalk Antigravity Cursor Anthropic OpenAI '
         'Google Microsoft Outlook Windows Linux Python Node JavaScript TypeScript JSON API MCP Hook Guard '
         'Filter Agent Agents Ledger Todo Backlog Progress Done Blocked Open Closed High Medium Low Critical '
@@ -1048,6 +1059,11 @@ _PAPERCLIP_NAME_STOPLIST = frozenset(
         'ED ICU CCU HDU MH MHS EMHS NMHS SMHS WACHS CAHS RPH FSH SCGH KEMH PCH GP NFR NOK MDT ECG MRI CT BP HR IV IM PO PRN BD TDS QID MANE NOCTE STAT TODO FYI ASAP TBC TBA NA OK PDF CSV SQL URL ID IDS UI CI PR PRS'
     ).split()
 )
+
+
+# Josh's product words (30 Dec 2026). A field labelled as a name ("Surname: Code") still counts them as a name.
+_PRODUCT_NAME_WORDS = frozenset('Code Colab Pro Worker Hub Daily Switchboard Telegram Cloud Local Bot Copilot PsychSift Docling Zotero Gateway Desktop CLI Edge Estate Proxy Sidecar Runner Pipeline Library Server Portal Broker Notary Sweeper Watchdog Vault Drive Gmail Docs Sheets Wrangler Workers Fly Nous Ollama MiniMax Perplexity Firecrawl Composio Todoist Wispr Plaud Obsidian'.lower().split())
+_LABELLED_NAME_START_RE = re.compile(r'''^[\s"'(]*(?:patient(?:[ _-]?name)?|surname|family[ _-]?name|last[ _-]?name|given[ _-]?names?|first[ _-]?name|full[ _-]?name|name)[ \t]*[:=]''', re.I)
 
 
 @functools.lru_cache(maxsize=8192)
@@ -1692,8 +1708,10 @@ def _read_wide_name_spans(text: str) -> list[tuple[int, int]]:
     label words) are stoplisted, so "RE: Voluntary referral, UMRN A1234567" (no name) still shows its UMRN."""
     out: list[tuple[int, int]] = []
     for s_, e_ in _paperclip_name_spans(text, None) + _paperclip_lower_label_spans(text):
-        words = [w for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", text[s_:e_]) if w.lower() not in _READ_LABEL_WORDS]
-        if any(not _is_paperclip_stopword(w) and not _ID_LABEL_WORD_RE.fullmatch(w) for w in words):
+        span = text[s_:e_]
+        labelled = bool(_LABELLED_NAME_START_RE.match(span))
+        words = [w for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", span) if w.lower() not in _READ_LABEL_WORDS]
+        if any((not _is_paperclip_stopword(w) or (labelled and w.lower() in _PRODUCT_NAME_WORDS)) and not _ID_LABEL_WORD_RE.fullmatch(w) for w in words):
             out.append((s_, e_))
     return out
 
@@ -1814,8 +1832,19 @@ def _evaluate_text(
                     reasons.append('read_umrn_and_name')
                     spans.extend(trim_medicines(text, prox))
 
+    notices: list[str] = []
     if core_tier:
         for reason, found in find_core_spans(text).items():
+            if reason in NOTICE_REASONS:
+                notices.append(reason)
+                # A Medicare number beside a likely person name identifies a patient, so it blocks like a UMRN beside a name.
+                if reason == CORE_REASONS['medicare'] and patient_check_enabled:
+                    names = _find_spans(c['patient_name_re'], text) + _read_wide_name_spans(text)
+                    near = _find_proximity_spans(found, names, _PAPERCLIP_PROXIMITY_CHARS)
+                    if near:
+                        reasons.append(MEDICARE_NAME_REASON)
+                        spans.extend(near)
+                continue
             reasons.append(reason)
             spans.extend(found)
 
@@ -1842,6 +1871,7 @@ def _evaluate_text(
         'blocked': bool(unique_reasons),
         'tier': normalized_tier,
         'reasons': unique_reasons,
+        'notices': list(dict.fromkeys(notices)),
         'spans': _without_doses(text, spans, c['known_only']) if need_spans else spans,
         's1a_calibrated': c['s1a_calibrated'],
         'degraded': bool(resolved_spec.get('degraded')),
@@ -1866,6 +1896,7 @@ def check_patient_data(
         'blocked': res['blocked'],
         'tier': res['tier'],
         'reasons': res['reasons'],
+        'notices': res.get('notices', []),
         's1a_calibrated': res['s1a_calibrated'],
         'degraded': res['degraded'],
     }
@@ -1919,6 +1950,35 @@ def _as_leaf_text(value: Any) -> str | None:
     return None
 
 
+def _deep_leaf_text(value: Any, info: dict[str, bool] | None = None) -> str:
+    """Everything under a too-deep value as plain text, walked with an explicit stack (twin of deepLeafText). Every leaf
+    is read: a shallow object has no size cap, so a deep one gets none."""
+    parts: list[str] = []
+    size = 0
+    stack = [value]
+    seen_ids: set[int] = set()
+    if info is not None:
+        info['complete'] = True
+    while stack:
+        v = stack.pop()
+        if v is None:
+            continue
+        leaf = v if isinstance(v, str) else _as_leaf_text(v)
+        if leaf is not None:
+            if leaf:
+                parts.append(leaf)
+                size += len(leaf)
+            continue
+        if not isinstance(v, (dict, list, tuple)) or id(v) in seen_ids:
+            continue
+        seen_ids.add(id(v))
+        items = list(v.items()) if isinstance(v, dict) else [('', x) for x in v]
+        for k, x in reversed(items):
+            xl = x if isinstance(x, str) else _as_leaf_text(x)
+            stack.append(f'{k}: {xl}' if k and xl is not None else x)
+    return '\n'.join(parts)
+
+
 def _collect_strings(
     value: Any,
     leaves: list[str],
@@ -1927,7 +1987,13 @@ def _collect_strings(
     depth: int = 0,
     key_path: list[str] | None = None,
 ) -> None:
-    if depth > 64 or value is None:
+    if value is None:
+        return
+    if depth > 64:
+        # Josh, 30 Dec 2026: deep nesting alone never blocks. Read what lies deeper as one text leaf instead of stopping.
+        deep_text = _deep_leaf_text(value)
+        if deep_text:
+            leaves.append(deep_text)
         return
     path = key_path if key_path is not None else []
     if _as_leaf_text(value) is not None:
@@ -2017,12 +2083,16 @@ def check_object_patient_data(
 
     leaves: list[str] = []
     sibling_groups: list[list[str]] = []
+    notices: list[str] = []
     _collect_strings(value, leaves, sibling_groups, set(), 0)
 
     def _add(res: dict[str, Any]) -> None:
         for r in res['reasons']:
             if r not in reasons:
                 reasons.append(r)
+        for r in res.get('notices', []):
+            if r not in notices:
+                notices.append(r)
 
     for leaf in leaves:
         _add(_evaluate_text(leaf, normalized_tier, resolved_spec, switch_state=state, need_spans=False))
@@ -2037,6 +2107,7 @@ def check_object_patient_data(
         'blocked': bool(reasons),
         'tier': normalized_tier,
         'reasons': reasons,
+        'notices': notices,
         's1a_calibrated': c['s1a_calibrated'],
         'degraded': bool(resolved_spec.get('degraded')),
     }
@@ -2065,12 +2136,22 @@ _NAME_KEY_RE = re.compile(r'^(?:(?:patient|person|client|full|given|first|last|f
 
 
 def _map_strings(value: Any, fn, key: str = '', depth: int = 0) -> Any:
-    if depth > 64:
-        return value
     if isinstance(value, str):
         return fn(value, key)
     if _as_leaf_text(value) is not None and _IDENTIFIER_KEY_RE.match(key or ''):
         return fn(_as_leaf_text(value), key)
+    if depth > 64:
+        # Too deep to rewrite field by field: unchanged when its text holds nothing to mask, otherwise replaced by its
+        # masked text so the write still goes through (twin of mapStrings). A scan cut short by the cap is never handed
+        # back as if it were the whole part: that part is masked whole.
+        if not isinstance(value, (dict, list, tuple)):
+            return value
+        info: dict[str, bool] = {}
+        deep_text = _deep_leaf_text(value, info)
+        masked = fn(deep_text, key) if deep_text else deep_text
+        if masked == deep_text:
+            return value
+        return masked if info.get('complete', True) else PATIENT_MASK
     if isinstance(value, (list, tuple)):
         return [_map_strings(v, fn, key, depth + 1) for v in value]
     if isinstance(value, dict):

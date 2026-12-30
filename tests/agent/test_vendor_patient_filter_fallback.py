@@ -27,8 +27,8 @@ from agent import outbound_guard
 VENDOR_DIR = Path(mpf.__file__).resolve().parent / "vendor" / "ai_rules"
 VENDOR_FILTER = VENDOR_DIR / "patient_filter.py"
 VENDOR_SPEC = VENDOR_DIR / "sensitive-patterns.json"
-PIN_COMMIT = "9b3b24a980ff4c4d774d541660ae68159caa992e"
-PIN_FILTER_SHA256 = "076fee0d7f8e8137cf6b73aefdfec9b641838fe7963cafbad9f59830aa6fca85"
+PIN_COMMIT = "b68aae73cdf6228d535e9f3b1b2a8f42b5764958"
+PIN_FILTER_SHA256 = "4234b10de3999af198cedd6f722c8361acf668b9e13d81e50aecd3edcb7ab4cc"
 PIN_SPEC_SHA256 = "239560081fa3505e54b12ed05b603ee0d8e4618177e355d00f5fcd8538ecb6aa"
 
 SYNTH_NAME = "Ja" + "ne Ci" + "tizen"

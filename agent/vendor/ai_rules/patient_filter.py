@@ -205,6 +205,16 @@ _EXPLICIT_CLINICAL_KEY_RE = re.compile(
 )
 # Number fields the core filter reads by label ({'tfn': '...'}); medicare and medicare_number are labelled above.
 _TFN_KEY_RE = re.compile(r'tax[ _-]?file[ _-]?(?:number|num|no)|tfn', re.I)
+# Twin of MEDICARE_FIELD_KEY_RE and friends in patient-filter.mjs (30 Dec 2026 review).
+_MEDICARE_FIELD_KEY_RE = re.compile(r'medicare(?:[ _-]?(?:card|number|num|no|id))*', re.I)
+_MEDICARE_FIELD_NUMBER_RE = re.compile(r'\d(?:[ \t\u00a0\u2000-\u200a\u202f.\u2010-\u2015\u2212/-]{0,2}\d){8,10}')
+_MEDICARE_TEXT_NUMBER_RE = re.compile(r'(\bmedicare\b[^\d\n]{0,24})(\d(?:[ \t\u00a0\u2000-\u200a\u202f.\u2010-\u2015\u2212/-]{0,2}\d){8,10})(?!\d)', re.I)
+
+
+def _mask_medicare_in_text(s: str, replacement: str) -> str:
+    return _MEDICARE_TEXT_NUMBER_RE.sub(lambda m: m.group(1) + replacement, s)
+
+
 _MEDICARE_CARD_KEY_RE = re.compile(r'medicare(?:[ _-]?card(?:[ _-]?(?:number|num|no|id))?|[ _-]?(?:number|num|no|id))', re.I)
 _PATIENT_SCOPED_NAME_RE = re.compile(r'^(?:full[_. ]?)?name$', re.I)
 _SYNTHETIC_FIXTURE_PATH = r'(?:\.test\.[^/.\s]+$|(?:^|/)(?:tests|fixtures)/[^/].*)'
@@ -2138,8 +2148,11 @@ _NAME_KEY_RE = re.compile(r'^(?:(?:patient|person|client|full|given|first|last|f
 def _map_strings(value: Any, fn, key: str = '', depth: int = 0) -> Any:
     if isinstance(value, str):
         return fn(value, key)
-    if _as_leaf_text(value) is not None and _IDENTIFIER_KEY_RE.match(key or ''):
-        return fn(_as_leaf_text(value), key)
+    if _as_leaf_text(value) is not None and (_IDENTIFIER_KEY_RE.match(key or '') or _MEDICARE_FIELD_KEY_RE.fullmatch(key or '')):
+        # A number that comes back unchanged keeps its own type.
+        text = _as_leaf_text(value)
+        out = fn(text, key)
+        return value if out == text else out
     if depth > 64:
         # Too deep to rewrite field by field: unchanged when its text holds nothing to mask, otherwise replaced by its
         # masked text so the write still goes through (twin of mapStrings). A scan cut short by the cap is never handed
@@ -2202,7 +2215,9 @@ def _mask_object_fields(value: Any, tier: str, spec: dict[str, Any], replacement
             if c['known_only']:
                 return _mask_identifiers(s, c, replacement)
             # Numbers are looked for in the original text too: masking a name first can take the number's own letter with it.
-            return _mask_identifiers(_mask_identifiers(s, c, replacement, _patient_spans(s, tier, spec)), c, replacement)
+            return _mask_medicare_in_text(
+                _mask_identifiers(_mask_identifiers(s, c, replacement, _patient_spans(s, tier, spec)), c, replacement), replacement
+            )
 
         # A field masked whole is judged on what it first held, not on what the first pass left of it. The known-only run
         # keeps the older judgement, so that it refuses exactly what was refused before.
@@ -2210,6 +2225,7 @@ def _mask_object_fields(value: Any, tier: str, spec: dict[str, Any], replacement
             out if c['known_only'] else value,
             lambda s, k: replacement
             if (_IDENTIFIER_KEY_RE.match(k or '') and keyed_number.search(s)) or (_NAME_KEY_RE.match(k or '') and s.strip())
+            or (not c['known_only'] and _MEDICARE_FIELD_KEY_RE.fullmatch(k or '') and _MEDICARE_FIELD_NUMBER_RE.search(s))
             else mask(s),
         )
         blocked = check_object_patient_data(out, tier=tier, spec=spec, switch_state=state)['blocked']

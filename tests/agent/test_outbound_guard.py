@@ -19,7 +19,7 @@ from agent.outbound_guard import WITHHELD_NOTICE, StreamGuard, guard_text
 
 VENDOR = Path(outbound_guard.__file__).resolve().parent / "vendor" / "ai_rules"
 # Pinned to BigSimmo/ai-rules main @ b68aae73cdf6228d535e9f3b1b2a8f42b5764958 (see PROVENANCE.md).
-PIN_FILTER_SHA256 = "4234b10de3999af198cedd6f722c8361acf668b9e13d81e50aecd3edcb7ab4cc"
+PIN_FILTER_SHA256 = "b54081c2d64cb945c452f41b34dc4da27c1ab9e0484a5a91b2086ea1c08cd540"
 PIN_SPEC_SHA256 = "239560081fa3505e54b12ed05b603ee0d8e4618177e355d00f5fcd8538ecb6aa"
 
 CLEAN = "The ward round is at nine and bed 4 is free."

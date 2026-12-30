@@ -60,7 +60,7 @@ def _run_filter(value: Any) -> tuple[Any, bool]:
         if result.get("blocked"):
             return None, True
         return result.get("value", value), False
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- fail-closed PHI boundary: never log traceback or message that could echo withheld text
         # Type only: the message or traceback can hold the very text being withheld.
         logger.warning("outbound guard: filter raised %s; withholding", type(exc).__name__)
         return None, True

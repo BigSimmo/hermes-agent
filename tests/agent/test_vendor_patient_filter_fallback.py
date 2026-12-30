@@ -158,7 +158,7 @@ def _overlap_probe():
             if not busy.acquire(blocking=False):
                 raise KeyError(("names", str(value)))
             try:
-                time.sleep(0.005)
+                time.sleep(0.005)  # health: allow HX013 -- deliberate brief hold inside lock to detect unsynchronised concurrent entry without deadlocking serialised callers
             finally:
                 busy.release()
 

@@ -1473,7 +1473,8 @@ def test_a_clear_no_cancels_the_recorded_yes(intake_env, text):
     assert out.status == "withdrawn" and _live(intake_env) == []
     # Both copies had gone out, so it never says simply "cancelled".
     assert "Hermes's own copy" in out.reply_text and "went to hub and paperclip, and I can't recall that" in out.reply_text
-    assert "until 19:30 AWST" in out.reply_text and "left a note on the task" in out.reply_text
+    # A yes he typed himself lasts 24 hours from when he said it (josh, 31 Dec 2026).
+    assert "until 18:29 AWST" in out.reply_text and "left a note on the task" in out.reply_text
     (note,) = intake_env.posts
     assert note["url"].endswith("/issues/JOSA-9999/comments") and oai.OWNER_APPROVAL_V2_MARKER not in note["json"]["body"]
     assert "approves nothing" in note["json"]["body"]
@@ -1596,7 +1597,7 @@ def test_command_already_answered_in_hermes_is_said(intake_env):
 @requires_ai_rules
 def test_expired_yes_is_not_called_cancelled(intake_env):
     say, _ = _approved(intake_env)
-    later = NOW + dt.timedelta(hours=2)
+    later = NOW + dt.timedelta(hours=25)
     assert say("cancel that", 60, now=later) is None
     out = say("cancel that", 61, 50, now=later)
     assert out.code == "already-expired" and "Nothing to cancel" in out.reply_text

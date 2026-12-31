@@ -7,6 +7,7 @@ end-to-end suite against the real ``channel_approval.py`` and ``approval_record.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -1823,3 +1824,80 @@ def test_a_yes_while_paused_is_neither_signed_nor_sent(intake_env, monkeypatch, 
     estop.engage("test")
     assert yes(52).code == "paused" and intake_env.posts == []   # no retry either
     assert estop.disengage() and yes(53).status == "accepted"
+
+
+# ---------------------------------------------------------------------------
+# A plain yes without Reply (josh, 31 Dec 2026)
+# ---------------------------------------------------------------------------
+
+
+def _command_ask(command: str, why: str = "service restart") -> dict[str, Any]:
+    return dict(target="JOSA-9", step=oai.command_step(command), question=f"{why}: {command}")
+
+
+def _plain_yes(env, *, text="yes", ask=None, others=(), **msg):
+    store = oai.PendingRequestStore(clock=lambda: NOW)
+    req = _pending(**(ask or {}))
+    action = {k: getattr(req, k) for k in ("channel", "chat_id", "target", "step", "question", "hard_line")}
+    req = dataclasses.replace(req, action_digest=oai.compute_action_digest(**action))
+    for i, more in enumerate(others):
+        store.register(_pending(request_id=f"other-{i}", ask_message_id=str(30 + i), **more))
+    store.register(req, live_action=lambda: action)
+    return oai.handle_chat_update(_tg_update(**{"text": text, "message_id": 41, **msg}), store, config=env.make_config(),
+                                  http_post=env.http_post, now=NOW)
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("text", ["yes", "Yes please", "yep, thanks", "yes thank you!", "approve", "I approve", "go ahead", "yes, go ahead please"])
+@pytest.mark.parametrize("ask", [{}, _command_ask("systemctl restart made-up-service")])
+def test_plain_yes_without_reply_answers_the_only_ask(intake_env, text, ask):
+    out = _plain_yes(intake_env, text=text, ask=ask)
+    assert out is not None and out.status == "accepted", out
+    req = _pending(**ask)
+    assert out.record["scope"] == {"targets": [req.target], "steps": [req.step]}
+    assert out.record["words"] == text and req.target in out.reply_text
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("change", [
+    dict(others=[{}]),                                                      # two asks waiting
+    dict(message_id=42), dict(message_id=39), dict(ask=dict(ask_message_id="")),   # something else was said in between, or before the ask
+    dict(ask=dict(asked_at=(NOW - dt.timedelta(minutes=12)).isoformat())),
+    dict(ask=dict(asked_at=(NOW + dt.timedelta(seconds=30)).isoformat())),
+    dict(ask=dict(hard_line="new-spend")), dict(ask=dict(target="made-up-api-key", step="rotate", question="Rotate the API key?")),
+    dict(ask=dict(step="delete", question="Delete test service X?")), dict(ask=dict(question="Restart test service X and wipe its data?")),
+    dict(ask=dict(step="force_push", question="Update the branch?")), dict(ask=dict(step="send", question="Send the letter?")),
+    dict(ask=_command_ask("rm -rf /srv/made-up")), dict(ask=_command_ask("rmdir made-up")), dict(ask=_command_ask("git push origin main")),
+    dict(ask=_command_ask("systemctl restart a; systemctl restart b")), dict(ask=_command_ask("echo $(made-up)")),
+    dict(ask=_command_ask("'r'm made-up")), dict(ask=_command_ask("systemctl restart a\nsystemctl restart b")),
+    dict(from_id=int(STRANGER_ID)), dict(from_id=int(STRANGER_ID), chat_id=int(STRANGER_ID)), dict(chat_id=int(GROUP_CHAT_ID), chat_type="group"),
+    dict(forward_origin={"type": "user"}), dict(via_bot={"id": 1}), dict(from_is_bot=True), dict(edit_date=SENT_EPOCH),
+    dict(envelope_key="edited_message"), dict(reply_to_message={"message_id": 7}),
+    *(dict(text=t) for t in ("ok", "sure", "yes?", "yes but wait", "yes, not now", "yes if it is green", "no", "yes\nno", "yes to the other one",
+                             "\"yes\"", "y\u0435s", "yes \U0001f44e", "thanks", "yes yes delete it", "go ahead and wait")),
+])
+def test_plain_yes_without_reply_is_refused_outside_its_limits(intake_env, change):
+    out = _plain_yes(intake_env, **change)
+    assert out is None or out.status != "accepted", out
+    assert not [r for r in _read_store(intake_env.store_path) if r.get("sig")] and not intake_env.posts
+
+
+@requires_ai_rules
+def test_plain_yes_is_refused_while_paused(intake_env, monkeypatch):
+    monkeypatch.setattr(oai, "is_engaged", lambda: True)
+    out = _plain_yes(intake_env)
+    assert (out is None or out.status != "accepted") and not intake_env.posts
+
+
+@requires_ai_rules
+@pytest.mark.parametrize("text,taken", [("yes, restart it, thanks", True), ("yes please, thank you", True), ("yes thanks, restart test-service-y", False),
+                                        ("thanks", False), ("thank you for asking, not yet", False), ("yes, thank you, delete it", False)])
+def test_thanks_in_a_reply(intake_env, text, taken):
+    out = _plain_yes(intake_env, text=text, message_id=44, reply_to_message={"message_id": 40})
+    assert (out is not None and out.status == "accepted") is taken, out
+
+
+@requires_ai_rules
+def test_thanks_does_not_loosen_a_hard_line(intake_env):
+    out = _plain_yes(intake_env, text="yes thanks", ask=dict(hard_line="new-spend"), message_id=44, reply_to_message={"message_id": 40})
+    assert out.status == "declined"

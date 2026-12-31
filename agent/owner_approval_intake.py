@@ -604,7 +604,7 @@ _QUOTED_RE = re.compile(
 _DESTRUCTIVE_STEPS = frozenset({"delete", "drop", "destroy", "wipe", "purge", "remove", "truncate", "erase"})
 _STRICT_FILLER = frozenset(
     "yes yeah yep yup y ok okay sure i approve approved confirm confirmed go ahead do it please proceed "
-    "the a an this that for to of now".split()
+    "the a an this that for to of now thanks".split()
 )
 
 
@@ -667,7 +667,7 @@ def _says_where_it_goes(rest: str, req: PendingOwnerRequest) -> bool:
 
 def _is_plain_approval(text: str, req: PendingOwnerRequest, *, require_target: bool = False) -> bool:
     """Affirmation, operation and exact target, with nothing else of substance (every step)."""
-    rest = _NO_ASK_AGAIN_RE.sub(" ", text or "").lower()
+    rest = re.sub(r"\bthank you\b(?=[\s,.!]*$)", " ", _NO_ASK_AGAIN_RE.sub(" ", text or "").lower())
     target = (req.target or "").strip()
     named = bool(target) and bool(_exact_target_re(target).search(rest))
     if named:
@@ -756,7 +756,7 @@ def _command_problem(text: str, req: Any, hard: bool) -> Optional[tuple[str, str
         return "target-mismatch", "he names something this ask doesn't"
     if hard:
         return "hard-line-needs-explicit-words", "a hard line must name the command"
-    if not (_SAYS_YES_RE.match(text) or _RUN_IT_RE.match(text)) or _has_doubt(text, req.target) or not set(said) <= _PLAIN_WORDS | {req.target, req.target.lower()}:
+    if not (_SAYS_YES_RE.match(text) or _RUN_IT_RE.match(text)) or _has_doubt(text, req.target) or not set(said) <= _PLAIN_WORDS | {"thank", "you", req.target, req.target.lower()}:
         return "not-affirmative", "only a plain yes, or the command itself, may be said"
     return None
 
@@ -789,6 +789,44 @@ def _names_request(text: Any, req: PendingOwnerRequest, *, allow_step_only: bool
 
 def _is_bare_affirmative(text: Any) -> bool:
     return isinstance(text, str) and bool(_BARE_AFFIRMATIVE_RE.match(text))
+
+
+# A yes sent without Reply (josh, 31 Dec 2026). Same words and limits as edge-platform's src/notaryRules.ts. "ok" and "sure" are left
+# out: he also types them just to say he has read something.
+PLAIN_YES_WINDOW = dt.timedelta(minutes=10)
+_ONLY_YES_RE = re.compile(
+    r"(?:please )?(?:yes|yeah|yep|yup|approved?|i approve|yes i approve|yes approved?|(?:yes )?go ahead)(?: (?:please|thanks|thank you))*")
+# Asks he must answer by Reply even when they are no hard line: anything that may remove, overwrite, send or push.
+_REPLY_ONLY_RE = re.compile(
+    r"\b(?:delet|remov|wip(?:e|es|ed|ing)\b|eras|destroy|drop|purg|truncat|reset|overwrit|replac|uninstall|format|clear|clean|prune|kill"
+    r"|discard|rm\b|send|sent|forward|repl(?:y|ies)\b|e ?mail|mail|publish|share|push|force"
+    r"|(?:rmdir|rd|del|ri|unlink|shred|wipefs|dd|tee|mv|checkout|restore|branch|curl|wget|scp|sftp|rsync|ssh)\b|mkfs|revok)")
+
+
+def _answers_only_ask(raw_update: Any, sel: PendingSelection) -> bool:
+    """He typed nothing but a yes, right after the only waiting ask, within 10 minutes of it. Who he is, where he wrote it and whether
+    the ask is a hard line are checked with every other yes."""
+    msg, _ = _unwrap_raw_telegram_message(raw_update)
+    text, req = _get_field(msg, "text"), sel.pending
+    if req is None or sel.ambiguous or sel.pending_count != 1 or req.hard_line or _present(_get_field(msg, "reply_to_message")):
+        return False
+    if not isinstance(text, str) or len(text) > 60 or not re.fullmatch(r"[A-Za-z ,.!]+", text.strip()):
+        return False
+    if not _ONLY_YES_RE.fullmatch(" ".join(re.findall(r"[a-z]+", text.lower()))):
+        return False
+    # Telegram numbers a private chat's messages in order, so the next number means nothing else was said after the ask.
+    ask_id, message_id = str(req.ask_message_id or ""), _id_str(_get_field(msg, "message_id"))
+    if not (ask_id.isdecimal() and message_id.isdecimal() and int(message_id) == int(ask_id) + 1):
+        return False
+    asked, sent = (dt.datetime.fromisoformat(t) if t else None for t in (req.asked_at, _date_to_iso_with_tz(_get_field(msg, "date"))))
+    # Telegram gives whole seconds, so a yes in the same second as the ask can look a moment earlier.
+    if not asked or not sent or not dt.timedelta(seconds=-1) <= sent - asked <= PLAIN_YES_WINDOW:
+        return False
+    if _is_command(req) and ("\n" in _command_of(req).strip() or not _command_of(req).split()
+                             or not all(_SIMPLE_WORD_RE.fullmatch(w) for w in _command_of(req).split())):
+        return False   # quotes, chains and substitutions can hide what it does
+    about = " ".join((req.target or "", req.question or "", "" if _is_command(req) else req.step or ""))
+    return not _DELETES_RE.search(about) and not _REPLY_ONLY_RE.search(re.sub(r"[^a-z0-9]+", " ", about.lower()))
 
 
 def looks_like_yes_no(text: Any) -> bool:
@@ -1350,6 +1388,7 @@ def _handle_telegram_update_inner(
     expected_digest: str = "",
     current_action: Optional[Mapping[str, Any]] = None,
     said_no: bool = False,
+    answers_only_ask: bool = False,
 ) -> IntakeOutcome:
     """Process one RAW Telegram update against a pending owner request via ``channel_approval.take_approval``."""
     if not config.enabled:
@@ -1391,6 +1430,8 @@ def _handle_telegram_update_inner(
         request_id=pending.request_id,
         edited_override=edited_override,
     )
+    if answers_only_ask:   # as if he had pressed Reply; every other check still runs
+        ev = dataclasses.replace(ev, reply_to=pending.request_id)
     pending_fields = {f.name for f in dataclasses.fields(ca.Pending)}
     ca_pending_kwargs: dict[str, Any] = dict(
         request_id=pending.request_id,
@@ -1960,6 +2001,10 @@ def handle_chat_update(
             sel.pending.ask_message_id,
             sel.pending.request_id,
         )
+        if not replies_to_pending and _answers_only_ask(raw_update, sel):
+            outcome = _take(raw_update, store, sel.pending, config=config, pending_count=1, answers_only_ask=True, **kwargs)
+            if outcome.status in ("accepted", "delivery_failed"):
+                return outcome
         if not replies_to_pending and not looks_like_yes_no(text):
             return None
         if not replies_to_pending and not sel.ambiguous and _is_bare_affirmative(text):

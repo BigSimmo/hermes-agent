@@ -206,14 +206,34 @@ def test_stream_guard_lone_digit_after_complete_masked_number_continues(tail):
 
 
 @pytest.mark.parametrize("parts", [
-    ["123456", "7"], ["1234 ", "567"], ["12-34-56", "-7"], ["12 34 56 7", " 8"], ["1234567", "8"], ["123456", " 7"], ["123", "4567 2 weeks"],
-    ["G123456", "7"],
+    ["123456", "7"], ["1234 ", "567"], ["1234567", "8"], ["123", "4567 2 weeks"], ["12345", "6 2 weeks"], ["G123456", "7"],
+    ["1234567 and Jane Doe UMRN ", "G7654321"], ["1234567. | Jane Doe | UMRN | ", "G7654321"], ["G1234567, ", "H7654321"],
+    ["1234567 and Jane Doe ", "G7654321 (UMRN)"],
 ])
-def test_stream_guard_split_or_ambiguous_number_still_stops(parts):
+def test_stream_guard_split_or_labelled_number_still_stops(parts):
     g = StreamGuard()
     out = "".join(g.feed(c) for c in [f"Patient {NAME} UMRN {parts[0]}", *parts[1:]])
     assert g.closed is True
     assert out.endswith(WITHHELD_NOTICE)
+
+
+@pytest.mark.parametrize("number", ["123456", "1234 567", "12 34 56 7", "12-34-56", "G123 4567", "no. G123456"])
+@pytest.mark.parametrize("tail", [[" 2 weeks"], [" 2", " weeks"], [" - ", "2", " beds"], [" 1", "0 days"], ["-7"]])
+def test_stream_guard_digit_set_apart_from_any_complete_number_continues(number, tail):
+    g = StreamGuard()
+    first = g.feed(f"Patient {NAME} MRN {number}")
+    assert not any(ch.isdigit() for ch in first)  # six digits or more stay hidden, so the number is never whole
+    assert [g.feed(c) for c in tail] == tail
+    assert g.closed is False
+
+
+@pytest.mark.parametrize("text", ["Document D1234567 version 3 is current.", "Model A1234567 pump, serial 7654321."])
+@pytest.mark.parametrize("size", [1, 5, 12, 60])
+def test_stream_guard_unlabelled_code_after_masked_patient_continues(text, size):
+    g = StreamGuard()
+    assert "1234567" not in g.feed(f"Patient {NAME} UMRN G1234567. ")
+    assert "".join(g.feed(text[i:i + size]) for i in range(0, len(text), size)) == text
+    assert g.closed is False
 
 
 def test_stream_guard_masked_tail_catches_second_patient_umrn_and_trailing_digit():

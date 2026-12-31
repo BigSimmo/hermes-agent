@@ -96,10 +96,37 @@ def _digits(text: str) -> str:
 
 
 _SEP = r"[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]"  # what the filter allows between the digits of one number
-# A complete number (exactly seven digits, written together), then a lone digit after a space or dash: "1234567 2 weeks".
-_NUMBER_THEN_DIGIT = re.compile(
-    rf"(?<!\d)(?<!\d{_SEP})(?<!\d{_SEP}{{2}})(?<!\d{_SEP}{{3}})(\d{{7}}){_SEP}{{1,3}}(\d)(?!\d)"
-)
+# Digits written as one number, possibly in groups: "1234567", "12-34-567", "123456 2".
+_DIGIT_GROUPS = re.compile(rf"\d(?:{_SEP}{{0,3}}\d)+")
+_GROUP_GAP = re.compile(rf"{_SEP}+")
+# A code shaped like a UMRN. It counts as one only with a label beside it, or in a list or table under one.
+_CODE = re.compile(rf"(?<![A-Za-z0-9])([A-Za-z])({_SEP}{{0,3}}\d(?:{_SEP}?\d){{6}})(?!\w)")
+_LABEL = r"(?<![A-Za-z])(?:u?mrn|urn|hospital[\s_]{0,3}(?:number|num|no|id))s?(?![A-Za-z])"
+_LABEL_BEFORE = re.compile(
+    rf"{_LABEL}(?:\s*no\.)?[^\d.]{{0,40}}(?:[A-Za-z]?\d(?:{_SEP}?\d){{5,7}}(?:[\s,;/&|()]|and\b|or\b)+)*$", re.IGNORECASE)
+_LABEL_AFTER = re.compile(rf"[\s,(\[-]{{0,3}}(?:is\s+(?:(?:the|her|his|their)\s+)?)?{_LABEL}(?!\W{{0,4}}[A-Za-z]?\d)", re.IGNORECASE)
+
+
+def _split_digit_groups(match: re.Match) -> str:
+    """Set one or two digits that follow a complete number (six digits or more) apart: "123456 2" -> "123456. 2"."""
+    text = match.group()
+    seen, start = 0, 0  # digits so far, and where the current group starts
+    gaps = [(gap.start(), gap.end()) for gap in _GROUP_GAP.finditer(text)]
+    for (end, following), (next_end, _) in zip(gaps, [*gaps, (len(text), 0)][1:], strict=True):
+        seen, start = seen + end - start, following
+        if seen >= 6 and next_end - following <= 2:
+            return f"{text[:end]}. {text[following:]}"
+    return text
+
+
+def _set_apart(text: str) -> str:
+    """``text`` with unlabelled codes and digits after a complete number written so the filter reads them separately."""
+
+    def code(match: re.Match) -> str:
+        labelled = _LABEL_BEFORE.search(text[max(0, match.start() - 160):match.start()]) or _LABEL_AFTER.match(text, match.end())
+        return match.group() if labelled else f"{match.group(1)}. {match.group(2)}"
+
+    return _DIGIT_GROUPS.sub(_split_digit_groups, _CODE.sub(code, text))
 
 
 class StreamGuard:
@@ -109,8 +136,8 @@ class StreamGuard:
     and checks each new chunk together with those tails, so an identifier or name+number pair split
     across chunks is still caught even after an earlier chunk was masked. When a cross-chunk hit
     appears the chunk is replaced by the notice and the stream stays closed (nothing further is
-    released). A name on its own near an already-masked number is not a hit, nor is a lone digit
-    written after a complete one ("1234567 2 weeks"). Nothing is held back,
+    released). A name on its own near an already-masked number is not a hit, nor are one or two
+    digits written after a complete one ("123456 2 weeks") or a code with no UMRN label. Nothing is held back,
     so the part of a split number or key sent before the hit is recognised has already gone out.
     """
 
@@ -144,7 +171,7 @@ class StreamGuard:
                 combined_raw == WITHHELD_NOTICE
                 or (
                     _digits(combined_raw) != _digits(self._masked_tail + safe)
-                    and self._splits_number(raw_joined, safe)
+                    and self._splits_number(raw_joined, chunk)
                 )
                 or guard_text(emitted, path=self.path) != emitted
             ):
@@ -155,9 +182,7 @@ class StreamGuard:
             self._tail, self._raw_tail, self._masked_tail = emitted[-self.window:], raw_joined[-self.window:], None
         return safe
 
-    def _splits_number(self, raw_joined: str, safe: str) -> bool:
-        """Whether joining still masks other digits once a lone digit after a complete number is read as separate."""
-        before, after = (
-            guard_text(_NUMBER_THEN_DIGIT.sub(r"\1. \2", text), path=self.path) for text in (self._raw_tail, raw_joined)
-        )
-        return _digits(after) != _digits(before + safe)
+    def _splits_number(self, raw_joined: str, chunk: str) -> bool:
+        """Whether joining still masks digits that neither part masks alone, once separate numbers are set apart."""
+        before, own, after = (guard_text(_set_apart(t), path=self.path) for t in (self._raw_tail, chunk, raw_joined))
+        return _digits(after) != _digits(before + own)

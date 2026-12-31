@@ -123,14 +123,75 @@ def test_stream_guard_split_secret_with_masked_phi_closes_and_withholds():
 
 
 def test_stream_guard_cross_chunk_masked_phi_closes_and_withholds():
+    # A name split across chunks whose number is masked in its own chunk: no number goes out, so it continues.
     g = StreamGuard()
     first = g.feed("Patient Jo" + "hn ")
     second = g.feed("Sm" + "ith UMRN 1234567 and Ja" + "ne Do" + "e UMRN 7654321")
     assert first == "Patient John "
+    assert MASK in second
+    assert "1234567" not in second and "7654321" not in second
+    assert g.closed is False
+    # The number itself split across chunks closes the stream.
+    g = StreamGuard()
+    first = g.feed(f"Patient {NAME} UMRN 1")
+    second = g.feed("234567 and Ja" + "ne Do" + "e UMRN 7654321")
+    assert first.endswith("UMRN 1")
     assert second == WITHHELD_NOTICE
     assert g.closed is True
     assert g.feed("trailing") == ""
-    assert "1234567" not in second and "7654321" not in second
+
+
+@pytest.mark.parametrize("name", ["Dr Sarah Jones reviewed. ", "Patient Sarah Jones was seen. ", "JONES, Sarah attended. "])
+@pytest.mark.parametrize("name_first", [False, True])
+def test_stream_guard_ordinary_name_near_masked_pair_does_not_stop_reply(name, name_first):
+    pair = f"Patient {NAME} UMRN 1234567 settled. "
+    chunks = [name, pair] if name_first else [pair, name]
+    g = StreamGuard()
+    out = [g.feed(c) for c in [*chunks, "Continue olanzapine 10 mg nocte."]]
+    assert g.closed is False
+    assert name in out and out[-1] == "Continue olanzapine 10 mg nocte."
+    assert MASK in "".join(out) and "1234567" not in "".join(out)
+
+
+MASK = "[patient details removed]"
+SPLIT_KEY = "sk-an" + "t-api03-" + "ABCDEFGHIJKLMNOPQRSTUVWX" + "1234567890"
+
+
+def _feed_all(chunks):
+    g = StreamGuard()
+    return "".join(g.feed(c) for c in chunks if c), g.closed
+
+
+@pytest.mark.parametrize("suffix", ["", f" {NAME} UMRN 1234567"])
+def test_stream_guard_secret_split_in_two_or_three_never_goes_out(suffix):
+    text = f"token={SPLIT_KEY}{suffix}"
+    end = len("token=") + len(SPLIT_KEY)
+    for i in range(1, end):
+        for j in range(i, end, 3):  # j == i is the two-chunk split
+            out, closed = _feed_all([text[:i], text[i:j], text[j:]])
+            assert closed is True, (i, j)
+            assert SPLIT_KEY not in out, (i, j)
+
+
+def test_stream_guard_number_split_anywhere_never_goes_out():
+    text = f"Patient {NAME} UMRN 1234567 and Ja" + "ne Do" + "e UMRN 7654321."
+    for i in range(1, len(text)):
+        for j in range(i, len(text), 3):
+            out, _ = _feed_all([text[:i], text[i:j], text[j:]])
+            assert "1234567" not in out and "7654321" not in out, (i, j)
+
+
+def test_stream_guard_one_character_chunks():
+    for text, hidden in ((f"Patient {NAME} UMRN 1234567.", "1234567"), (f"token={SPLIT_KEY} end", SPLIT_KEY)):
+        out, closed = _feed_all(text)
+        assert closed is True
+        assert hidden not in out
+    clean = "Dr Sarah Jones reviewed. Clozapine 300 mg nocte, ANC 2.1. "
+    assert _feed_all(clean) == (clean, False)
+    g = StreamGuard()
+    g.feed(f"Patient {NAME} UMRN 1234567 settled. ")
+    assert "".join(g.feed(c) for c in clean) == clean
+    assert g.closed is False
 
 
 def test_stream_guard_masked_tail_catches_second_patient_umrn_and_trailing_digit():

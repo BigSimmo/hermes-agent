@@ -90,6 +90,10 @@ def guard_object(value: Any, path: str = "outbound") -> tuple[Any, bool]:
     return out, False
 
 
+def _digits(text: str) -> str:
+    return "".join(ch for ch in text if ch.isdigit())
+
+
 class StreamGuard:
     """Cumulative guard for a text stream whose chunks may split an identifier.
 
@@ -97,7 +101,8 @@ class StreamGuard:
     and checks each new chunk together with those tails, so an identifier or name+number pair split
     across chunks is still caught even after an earlier chunk was masked. When a cross-chunk hit
     appears the chunk is replaced by the notice and the stream stays closed (nothing further is
-    released).
+    released). A name on its own near an already-masked number is not a hit. Nothing is held back,
+    so the part of a split number or key sent before the hit is recognised has already gone out.
     """
 
     def __init__(self, *, path: str = "stream", window: int = 512) -> None:
@@ -118,31 +123,19 @@ class StreamGuard:
             return WITHHELD_NOTICE
         raw_joined = self._raw_tail + chunk
         combined_raw = guard_text(raw_joined, path=self.path)
-        if self._raw_tail == self._tail:
-            if safe != chunk or combined_raw != self._tail + chunk:
-                # Masked on its own, or only restricted once joined to earlier chunks.
-                # Close and withhold if the joined stream is withheld or if joining the tail with
-                # the individually-masked chunk still reveals a cross-chunk hit.
-                if (
-                    safe == chunk
-                    or combined_raw == WITHHELD_NOTICE
-                    or combined_raw != self._tail + safe
-                    or guard_text(self._tail + safe, path=self.path) != self._tail + safe
-                ):
-                    self.closed = True
-                    return WITHHELD_NOTICE
-        else:
-            # A prior chunk in the window was masked, so compare combined raw text against the
-            # masked raw tail + individually-masked chunk (and verify the emitted tail stays clean).
+        emitted = self._tail + safe
+        if not (combined_raw == raw_joined == emitted):
+            # Something in the window is masked or restricted. Stop only if the joined raw text is
+            # withheld, joining masks digits that would otherwise go out (a split number), or what the
+            # reader would hold is itself restricted. A name whose number is already masked passes.
             prev_raw = guard_text(self._raw_tail, path=self.path)
             if (
-                prev_raw == WITHHELD_NOTICE
-                or combined_raw == WITHHELD_NOTICE
-                or combined_raw != prev_raw + safe
-                or guard_text(self._tail + safe, path=self.path) != self._tail + safe
+                combined_raw == WITHHELD_NOTICE
+                or _digits(combined_raw) != _digits(prev_raw + safe)
+                or guard_text(emitted, path=self.path) != emitted
             ):
                 self.closed = True
                 return WITHHELD_NOTICE
-        self._tail = (self._tail + safe)[-self.window:]
+        self._tail = emitted[-self.window:]
         self._raw_tail = raw_joined[-self.window:]
         return safe

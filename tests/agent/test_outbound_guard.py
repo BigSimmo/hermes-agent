@@ -236,6 +236,14 @@ def test_stream_guard_unlabelled_code_after_masked_patient_continues(text, size)
     assert g.closed is False
 
 
+@pytest.mark.parametrize("sep", [" - ", ". ", " \u2013 "])
+def test_stream_guard_second_number_in_a_labelled_list_still_stops(sep):
+    g = StreamGuard()
+    out = "".join(g.feed(c) for c in [f"Patient {NAME} URN Z4809189", f"{sep}A92 ", "36 71", "9"])
+    assert g.closed is True
+    assert out.endswith(WITHHELD_NOTICE)
+
+
 def test_stream_guard_masked_tail_catches_second_patient_umrn_and_trailing_digit():
     other = "Ja" + "ne Do" + "e"
     for head, tail, leaked in (

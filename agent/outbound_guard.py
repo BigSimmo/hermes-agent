@@ -103,7 +103,8 @@ _GROUP_GAP = re.compile(rf"{_SEP}+")
 _CODE = re.compile(rf"(?<![A-Za-z0-9])([A-Za-z])({_SEP}{{0,3}}\d(?:{_SEP}?\d){{6}})(?!\w)")
 _LABEL = r"(?<![A-Za-z])(?:u?mrn|urn|hospital[\s_]{0,3}(?:number|num|no|id))s?(?![A-Za-z])"
 _LABEL_BEFORE = re.compile(
-    rf"{_LABEL}(?:\s*no\.)?[^\d.]{{0,40}}(?:[A-Za-z]?\d(?:{_SEP}?\d){{5,7}}(?:[\s,;/&|()]|and\b|or\b)+)*$", re.IGNORECASE)
+    rf"{_LABEL}(?:(?:\s*no\.)?[^\d.]{{0,40}}|\.\s*)"
+    rf"(?:(?:[A-Za-z]{_SEP}{{0,3}})?\d(?:{_SEP}{{0,3}}\d){{5,7}}(?:[\s,;:./&|()\u2010-\u2014-]|and\b|or\b)+)*$", re.IGNORECASE)
 _LABEL_AFTER = re.compile(rf"[\s,(\[-]{{0,3}}(?:is\s+(?:(?:the|her|his|their)\s+)?)?{_LABEL}(?!\W{{0,4}}[A-Za-z]?\d)", re.IGNORECASE)
 
 

@@ -1,6 +1,5 @@
 #!/command/with-contenv sh
 # shellcheck shell=sh
-# Status: UNUSED by default on Fly (no-op exit 0 unless HERMES_TEXT is explicitly set).
 # Switchboard text-only answer endpoint (agent-estate vm/switchboard/HERMES-CLOUD-ROUTE.md).
 # Off unless HERMES_TEXT is truthy. It listens on 127.0.0.1:8765 only, and it answers only
 # while the root-owned /etc/hermes-text/enabled exists. That file is created once per boot

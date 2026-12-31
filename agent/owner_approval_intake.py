@@ -1494,8 +1494,7 @@ def _handle_telegram_update_inner(
         _refuse_withdrawn(ca, config.record_store_path, ev, pending, sinks, eff_now)
 
     def accepts(words: str) -> bool:
-        """Would these words, typed as a direct reply now, be taken?"""
-        # Not sent yet, so it has no number of its own. The shared check refuses a yes with none, and this one is never signed.
+        """Would these words, typed as a direct reply now, be taken? They have no message number yet; this trial is never signed."""
         reply = dataclasses.replace(ev, text=words, sent_at=eff_now.isoformat(), message_id="not-sent-yet", forwarded=False, via_bot=False,
                                     edited=False, reply_to=pending.request_id if pending.ask_message_id else "")
         try:

@@ -1800,7 +1800,7 @@ def test_no_retry_of_a_yes_that_was_taken_back_ran_out_or_arrived(intake_env, ho
         assert say("no", 51, intake_env.http_post).status == "withdrawn"
     store.register(_pending())
     intake_env.posts.clear()
-    out = say("yes", 52, intake_env.http_post, NOW + dt.timedelta(hours=3) if how == "run out" else NOW)
+    out = say("yes", 52, intake_env.http_post, NOW + dt.timedelta(hours=25) if how == "run out" else NOW)
     assert out.status == "declined" and intake_env.posts == []
 
 

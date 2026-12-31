@@ -131,6 +131,9 @@ HIDE_CASES = {
     "phrase": ("pass" + f"word: Correct7 horse battery staple\n{REST}", ["Correct7", "horse", "battery", "staple"], ["\n" + REST]),
     "key_two_lines": (f"token={SPLIT_KEY[:28]}\n{SPLIT_KEY[28:]}\n{REST}", [SPLIT_KEY[7:28], SPLIT_KEY[28:]], ["\n" + REST]),
     "key_second_line_words": (f"token={SPLIT_KEY[:28]}\n{SPLIT_KEY[28:]} is it\n{REST}", [SPLIT_KEY[7:28], SPLIT_KEY[28:]], ["\n" + REST]),
+    "key_after_blank": (f"token={SPLIT_KEY[:28]}\n\n{SPLIT_KEY[28:]}\n{REST}", [SPLIT_KEY[7:28], SPLIT_KEY[28:]], ["\n" + REST]),
+    "key_after_blanks": (f"token={SPLIT_KEY[:28]}\r\n \n\n{SPLIT_KEY[28:]}\n\n{REST}", [SPLIT_KEY[7:28], SPLIT_KEY[28:]], ["\n\n" + REST]),
+    "key_then_blank": (f"token={SPLIT_KEY}\n\n{REST}", [SPLIT_KEY[7:]], ["\n\n" + REST]),
     "pin_groups": (f"pin: 4821 9933\n{REST}", ["4821", "9933"], ["\n" + REST]),
     "two_quoted": ("pass" + f'word: "abc12345" "defg6789"\n{REST}', ["abc12345", "defg6789"], ["\n" + REST]),
     "unclosed": ("pass" + f'word: "correct horse battery\n{REST}', ["correct", "horse", "battery"], ["\n" + REST]),
@@ -279,6 +282,11 @@ def test_object_hides_a_whole_structured_secret():
         out, withheld = outbound_guard.guard_object(value)
         text = json.dumps(out)
         assert not withheld and out["note"] == "fine"
+        assert not [p for v in (SPLIT_KEY[7:28], SPLIT_KEY[28:]) for p in _pieces_of(v, 4) if p in text], text
+    for value in ({"rows": [{"t": f"token={halves[0]}"}, {"t": halves[1]}]}, {"a": f"token={halves[0]}", "n": 3, "gap": "", "b": halves[1]}):
+        out, withheld = outbound_guard.guard_object({**value, "finish_reason": "stop", "note": REST})
+        text = json.dumps(out)
+        assert not withheld and out["note"] == REST and out["finish_reason"] == "stop" and out.get("n", 3) == 3
         assert not [p for v in (SPLIT_KEY[7:28], SPLIT_KEY[28:]) for p in _pieces_of(v, 4) if p in text], text
     out, _ = outbound_guard.guard_object({"text": "pass" + 'word: "correct horse battery'})
     assert out == {"text": HIDDEN}
@@ -861,6 +869,16 @@ async def _sse_body(frames) -> str:
         return resp
 
     return await _get_body(_sse_app(writer))
+
+
+@pytest.mark.asyncio
+async def test_api_sse_frame_hides_a_key_that_runs_on_into_the_next_field():
+    from gateway.platforms.api_server import _sse_frame
+
+    rows = [{"t": f"token={SPLIT_KEY[:28]}"}, {"t": SPLIT_KEY[28:]}]
+    body = await _sse_body([_sse_frame({"type": "tool.output", "rows": rows, "status": "ok", "note": REST}, event="tool.output")])
+    assert REST in body and '"ok"' in body
+    assert not [p for v in (SPLIT_KEY[7:28], SPLIT_KEY[28:]) for p in _pieces_of(v, 4) if p in body], body
 
 
 @pytest.mark.asyncio

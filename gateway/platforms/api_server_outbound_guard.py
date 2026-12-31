@@ -19,7 +19,7 @@ from typing import Any
 
 from aiohttp import web
 
-from agent.outbound_guard import WITHHELD_NOTICE, StreamGuard, guard_field, guard_object, guard_text
+from agent.outbound_guard import HIDDEN, WITHHELD_NOTICE, SecretRun, StreamGuard, guard_field, guard_object, guard_text
 
 _ERROR_BODY = {
     "error": {
@@ -80,6 +80,7 @@ class _Frame:
     def __init__(self, head: list[str], payload: str, original: Any, tail: list[str]) -> None:
         self.head, self.payload, self.original, self.tail = head, payload, original, tail
         self.value: Any = None
+        self.run = SecretRun()
         self.slots: dict[tuple, tuple[dict, str]] = {}  # stream key -> where its text sits in value
 
     def add(self, key: tuple, text: str) -> None:
@@ -188,7 +189,10 @@ class _SseGuards:
 
     def _walk(self, value: Any, frame: _Frame, texts: dict[tuple, str], key: tuple, event: str) -> Any:
         if isinstance(value, str):
-            return self.whole(key, value)
+            name = next((p for p in reversed(key) if isinstance(p, str)), "")
+            shown = HIDDEN if frame.run.goes_on(name, value) else self.whole(key, value)
+            frame.run.ended(name, shown)
+            return shown
         if isinstance(value, list):
             out = []
             for i, v in enumerate(value):

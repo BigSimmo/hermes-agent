@@ -117,9 +117,11 @@ def _line_end(text: str, at: int, final: bool) -> int:
     """End of what is hidden with a secret that ends at ``at``.
 
     How far a secret goes on is not certain, so the rest of its line goes too, and the lines after it
-    while they can be more of it. ``len(text)`` when the text stops before that is known.
+    while they can be more of it (blank lines between do not end it). ``len(text)`` when the text
+    stops before that is known.
     """
     end = text.find("\n", at)
+    stop = end  # where it ends if no later line belongs to it
     while end >= 0:
         after = text.find("\n", end + 1)
         line = text[end + 1:after if after >= 0 else len(text)]
@@ -127,9 +129,13 @@ def _line_end(text: str, at: int, final: bool) -> int:
             words = line.split()
             whole = words[:-1]  # the last one may still be growing
             plain = any(not any(ch.isdigit() for ch in w) for w in whole)
-            return end if plain and not _continues(" ".join([*whole, "x"])) else len(text)
-        if not _continues(line):
-            return end
+            return stop if plain and not _continues(" ".join([*whole, "x"])) else len(text)
+        if any(ch.isalnum() for ch in line):
+            if not _continues(line):
+                return stop
+            stop = after
+        elif after < 0:
+            return stop
         end = after
     return len(text)
 
@@ -227,26 +233,49 @@ def _safe_text(module: Any, text: str) -> str:
     raise _Withhold("still refused")
 
 
-def _hide_leaves(module: Any, value: Any, key: str = "", path: tuple[str, ...] = ()) -> Any:
+class SecretRun:
+    """Follows the text fields of an object in order: a secret can run on into the next field, as into the next line."""
+
+    def __init__(self) -> None:
+        self._after: str | None = None  # name of the field that ended in a secret
+
+    def ended(self, key: str, shown: Any) -> None:
+        """Note how the field ``key`` is shown."""
+        if not isinstance(shown, str) or not any(ch.isalnum() for ch in shown):
+            return
+        if key == self._after or not _LABEL.fullmatch(shown):
+            self._after = key if shown.rstrip().endswith(HIDDEN) else None
+
+    def goes_on(self, key: str, value: Any) -> bool:
+        if self._after is None or not isinstance(value, str) or not _continues(value):
+            return False
+        # A lower-case word under another name is a label ("finish_reason": "stop"), not half a key.
+        return key == self._after or not _LABEL.fullmatch(value)
+
+
+_LABEL = re.compile(r"[a-z]+(?:[_.-][a-z]+)*")
+
+
+def _hide_leaves(module: Any, value: Any, run: SecretRun, key: str = "", path: tuple[str, ...] = ()) -> Any:
+    if run.goes_on(key, value):
+        return HIDDEN
     if isinstance(value, (dict, list, tuple)) and value and module._SECRET_KEY_RE.fullmatch(key):
         if _refused(module, {key: value})[0]:
+            run.ended(key, HIDDEN)
             return HIDDEN  # which parts belong to the secret is not certain
     if isinstance(value, dict):
-        return {k: _hide_leaves(module, v, k if isinstance(k, str) else "", (*path, str(k))) for k, v in value.items()}
+        return {k: _hide_leaves(module, v, run, k if isinstance(k, str) else "", (*path, str(k))) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        out: list[Any] = []
-        for v in value:
-            # A secret can run on into the next item, as it can into the next line.
-            more = bool(out) and isinstance(out[-1], str) and out[-1].endswith(HIDDEN) and isinstance(v, str) and _continues(v)
-            out.append(HIDDEN if more else _hide_leaves(module, v, key, path))
-        return out
+        return [_hide_leaves(module, v, run, key, path) for v in value]
     leaf = module._as_leaf_text(value)
     if not leaf:
         return value
     hidden = _hide_secrets(module, leaf)
     # A plain value under a secret's name ({"password": "..."}) is only recognisable with that name.
     if module.find_core_spans(module._format_clinical_leaf(list(path), key, hidden)).get("secret"):
-        return HIDDEN
+        hidden = HIDDEN
+    if isinstance(value, str):
+        run.ended(key, hidden)
     return value if hidden == leaf else hidden
 
 
@@ -281,7 +310,7 @@ def guard_object(value: Any, path: str = "outbound") -> tuple[Any, bool]:
         with _filter() as module:
             refused, out = _refused(module, value)
             if refused or _has_open_value(value):
-                refused, out = _refused(module, _hide_leaves(module, value))
+                refused, out = _refused(module, _hide_leaves(module, value, SecretRun()))
             if refused:
                 raise _Withhold("still refused")
     except Exception as exc:  # health: allow BLE001 -- fail-closed PHI boundary

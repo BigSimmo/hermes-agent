@@ -410,6 +410,46 @@ async def test_gateway_pause_command_engages_and_resumes(hermes_home):
     assert "wasn't paused" in reply.lower()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["stop", "STOP", " Stop "])
+async def test_gateway_pause_stop_never_lifts_a_stop(hermes_home, word):
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    reply = await runner._handle_pause_command(_FakePauseEvent(word))
+    assert "paused" in reply.lower() and "resumed" not in reply.lower()
+    assert estop.is_engaged() is True
+
+    estop.engage(reason="deploy window")
+    reply = await runner._handle_pause_command(_FakePauseEvent(word))
+    assert "already paused" in reply.lower()
+    assert estop.is_engaged() is True
+    assert estop.get_state()["reason"] == "deploy window"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["off", "resume", "disengage", "OFF"])
+async def test_gateway_pause_lift_words_still_lift(hermes_home, word):
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    estop.engage(reason="deploy window")
+    reply = await runner._handle_pause_command(_FakePauseEvent(word))
+    assert "resumed" in reply.lower()
+    assert estop.is_engaged() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["stop it", "stop now", "off peak work", "stop."])
+async def test_gateway_pause_reason_holding_a_lift_word_engages(hermes_home, reason):
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    await runner._handle_pause_command(_FakePauseEvent(reason))
+    assert estop.is_engaged() is True
+    assert estop.get_state()["reason"] == reason.strip()
+
+
 def test_pause_command_registered_for_gateway():
     from hermes_cli.commands import GATEWAY_KNOWN_COMMANDS, resolve_command
 

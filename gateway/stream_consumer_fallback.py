@@ -345,7 +345,10 @@ class StreamFallbackMixin:
 
     async def _send_commentary(self, text: str) -> bool:
         """Send a completed interim assistant commentary message."""
-        text = self._clean_for_display(text)
+        raw = self._clean_for_display(text)
+        text = self._outbound.feed_whole(raw) if self._outbound is not None else raw
+        if self._outbound is not None:
+            self._mark_message_start()
         if not text.strip():
             return False
         try:
@@ -371,6 +374,8 @@ class StreamFallbackMixin:
                 # actually carried the final response, vs. unrelated commentary delivered during a session
                 # split (#14238).
                 self._delivered_commentary_texts.append(text)
+                if self._outbound is not None:
+                    self._delivered_raw_texts.append(raw.strip())
             return result.success
         except Exception as e:
             logger.error("Commentary send error: %s", e)

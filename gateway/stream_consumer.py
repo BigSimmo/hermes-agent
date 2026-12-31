@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import copy
 import inspect
 import logging
 import queue
@@ -21,7 +22,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from agent.outbound_guard import StreamGuard, guard_text
+from agent.outbound_guard import StreamGuard
 from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
 from gateway.platforms.base import _custom_unit_to_cp
 from gateway.config import (
@@ -113,6 +114,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     # is answered out of the OLD tombstone and dropped.  49 bits stays inside JS 2^53.
     _draft_id_counter: int = secrets.randbits(49)
     _outbound: Optional[StreamGuard] = None  # set per instance for adapters that filter outbound text
+    _before_message: Optional[StreamGuard] = None  # the guard as it was when the current message began
     _raw_ledger: str = ""
 
     def __init__(
@@ -173,6 +175,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         # split at the length limit can never show half of a number or key. None: nothing to guard.
         self._outbound = (StreamGuard(path="stream_consumer")
                           if getattr(type(adapter), "GUARDS_OUTBOUND_TEXT", False) is True else None)
+        self._delivered_raw_texts: list[str] = []  # guarded adapters: whole earlier messages, before the guard
+        self._before_message = copy.copy(self._outbound)
         self._before_finalize_notified = False
         self._reset_message_state()
 
@@ -316,9 +320,24 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             self._accumulated += text
             self._stream_ledger += text
 
+    def _mark_message_start(self) -> None:
+        """What comes next is a new message; it is still read together with the ones before it."""
+        if self._outbound is not None:
+            self._flush_outbound()
+            self._before_message = copy.copy(self._outbound)
+
     def _guarded(self, text: str) -> str:
-        """``text`` as the adapter would send it."""
-        return guard_text(text, path="stream_consumer") if self._outbound is not None and text else text
+        """``text`` as it may be shown after the earlier messages of this turn."""
+        return self._before_message.check(text) if self._before_message is not None and text else text
+
+    def guarded_final(self, text: str) -> str:
+        """The reply as the gateway may send it itself: a number can belong to a name shown before a tool call."""
+        return self._guarded(text)
+
+    def _delivered_whole(self, text: str) -> bool:
+        """Whether an earlier message of this turn was this text, before the guard."""
+        target = self._clean_for_display(text or "").strip()
+        return self._outbound is not None and bool(target) and target in self._delivered_raw_texts
 
     def _mark_skip_redundant_finalize(self) -> None:
         """Mark the turn final as delivered by a prior mid-stream edit.  Records what was
@@ -389,7 +408,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         target = self._clean_for_display(self._guarded(text or "")).strip()
         seen = (self._visible_prefix(), *self._delivered_commentary_texts,
                 *self._delivered_segment_texts)
-        return bool(target) and any(self._guarded(sent).strip() == target for sent in seen)
+        return self._delivered_whole(text) or bool(target) and any(self._guarded(sent).strip() == target for sent in seen)
 
     def has_durably_delivered_text(self, text: str) -> bool:
         """``has_delivered_text`` restricted to deliveries that outlive the turn: commentary and
@@ -400,7 +419,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         seen = [*self._delivered_commentary_texts, *self._delivered_segment_texts]
         if self._already_sent:
             seen.append(self._visible_prefix())
-        return bool(target) and any(self._guarded(sent).strip() == target for sent in seen)
+        return self._delivered_whole(text) or bool(target) and any(self._guarded(sent).strip() == target for sent in seen)
 
     def on_segment_break(self) -> None:
         """Finalize the current stream segment and start a fresh message."""
@@ -482,6 +501,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         finalized = self._clean_for_display(self._last_sent_text).strip()
         if finalized:
             self._delivered_segment_texts.append(finalized)
+            if self._raw_ledger and self._clean_for_display(self._stream_ledger).strip() == finalized:
+                self._delivered_raw_texts.append(self._clean_for_display(self._raw_ledger).strip())
             self._last_segment_delivery = None
             if self._message_id and self._message_id != "__no_edit__":
                 self._last_segment_delivery = (
@@ -705,7 +726,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 return tick
             if item is _NEW_SEGMENT:
                 tick.got_segment_break = True
-                self._flush_outbound()
+                self._mark_message_start()
                 return tick
             if item is _REOPEN_SEED:
                 tick.got_reopen_seed = True
@@ -719,17 +740,17 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                     self._tool_progress_active = True
             elif kind is _APPROVAL_BOUNDARY:
                 tick.approval_boundary = (item[1], item[2])
-                self._flush_outbound()
+                self._mark_message_start()
                 return tick
             elif kind is _COMMENTARY:
                 tick.commentary_text = item[1]
-                self._flush_outbound()
+                self._mark_message_start()
                 return tick
             elif kind is _FLUSH:
                 # Barrier: finalize like a tool boundary, signal at the end of the tick.
                 tick.got_flush = tick.got_segment_break = True
                 tick.flush_event = item[1]
-                self._flush_outbound()
+                self._mark_message_start()
                 return tick
             else:
                 self._filter_and_accumulate(item)

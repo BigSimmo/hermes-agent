@@ -19,7 +19,7 @@ from typing import Any
 
 from aiohttp import web
 
-from agent.outbound_guard import WITHHELD_NOTICE, StreamGuard, guard_object, guard_text
+from agent.outbound_guard import WITHHELD_NOTICE, StreamGuard, guard_field, guard_object, guard_text
 
 _ERROR_BODY = {
     "error": {
@@ -204,8 +204,11 @@ class _SseGuards:
                     result[k] = ""
                     texts[path] = v
                     frame.slots[path] = (result, k)
-                else:
-                    result[k] = self._walk(v, frame, texts, path, event)
+                    continue
+                checked = guard_field(k, v, path="api_server.sse") if v and isinstance(k, str) else None
+                if checked is not None and checked[1]:
+                    self.closed = True
+                result[k] = "" if self.closed else self._walk(v if checked is None else checked[0], frame, texts, path, event)
             return result
         return value
 
@@ -321,7 +324,7 @@ async def _on_response_prepare(request: web.Request, response: web.StreamRespons
             await write(data)
         try:
             rest = guard.finish()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail-closed PHI boundary
             guard.closed = True
             rest = _error_frame()
         if rest:

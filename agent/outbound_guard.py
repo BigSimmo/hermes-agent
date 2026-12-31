@@ -16,7 +16,9 @@ secret redaction and the optional memory filter.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
+import copy
 import importlib.util
 import logging
 import re
@@ -85,17 +87,61 @@ def _log_withheld(path: str, exc: Exception) -> None:
 
 _KEYISH = re.compile(r"(?<![A-Za-z0-9+/_=-])(?=[^\sa-z]*[a-z])(?=[^\sA-Z]*[A-Z])(?=[^\s0-9]*[0-9])[A-Za-z0-9+/_=-]{24,}")
 _KEYISH_REACH = 200
+_HIDDEN_CHARS = re.compile("[\x00\xad\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 
 
-def _secret_end(text: str, start: int, end: int) -> int:
-    """End of the hidden part: everything written on to an unquoted value goes with it ("abc,def")."""
-    if end > start and text[end - 1] in "\"'":
-        return end
-    while end < len(text) and not text[end].isspace():
-        if text.startswith("</", end) or (text[end] in "\"'`\\" and not text[end + 1:end + 2].isalnum()):
-            break
-        end += 1
-    return end
+_SECRET_NAME = r"(?:key|key[_-]?id|token|password|pass[ _-]?phrase|passwd|pwd|secret|passcode|pin(?:[ \t]+(?:code|number|no\.?))?)"
+_WS = r"[\s\u00a0\u2000-\u200a\u202f\u3000]"
+# A quoted or bracketed value after such a name can hold spaces, so it is not complete until it is closed.
+_VALUE_OPEN = re.compile(rf"{_SECRET_NAME}(?:\\?[\"'])?(?:{_WS}|is\b|[:=#])+(\\?[\"']|\[)", re.IGNORECASE)
+_VALUE_DONE = {
+    '\\"': re.compile(r'\\"[^"\\\n]*(?:\\"|\n)'),
+    "\\'": re.compile(r"\\'[^'\\\n]*(?:\\'|\n)"),
+    '"': re.compile(r'"(?:[^"\\\n]|\\.)*["\n]'),
+    "'": re.compile(r"'(?:[^'\\\n]|\\.)*['\n]"),
+    "[": re.compile(r"\[(?:[^\]\n]{0,64}[\]\n]|[^\]\n]{65})"),
+}
+
+
+def _continues(line: str) -> bool:
+    """Whether a line can be more of the secret on the line before it: no ordinary words in it."""
+    words = [w for w in _HIDDEN_CHARS.sub("", line).split() if any(ch.isalnum() for ch in w)]
+    if not words or not words[0].isascii():
+        return False
+    first = words[0].strip("\"'`,;*>|")
+    keylike = len(first) >= 8 and any(ch.isdigit() for ch in first) and any(ch.isalpha() for ch in first)
+    return len(words) == 1 or keylike or len(first) >= 24 or all(any(ch.isdigit() for ch in w) for w in words)
+
+
+def _line_end(text: str, at: int, final: bool) -> int:
+    """End of what is hidden with a secret that ends at ``at``.
+
+    How far a secret goes on is not certain, so the rest of its line goes too, and the lines after it
+    while they can be more of it. ``len(text)`` when the text stops before that is known.
+    """
+    end = text.find("\n", at)
+    while end >= 0:
+        after = text.find("\n", end + 1)
+        line = text[end + 1:after if after >= 0 else len(text)]
+        if after < 0 and not final:
+            words = line.split()
+            whole = words[:-1]  # the last one may still be growing
+            plain = any(not any(ch.isdigit() for ch in w) for w in whole)
+            return end if plain and not _continues(" ".join([*whole, "x"])) else len(text)
+        if not _continues(line):
+            return end
+        end = after
+    return len(text)
+
+
+def _open_values(text: str, final: bool) -> list[tuple[int, int]]:
+    """Quoted values after a secret's name whose closing quote is missing: the filter only reads closed ones."""
+    found = []
+    for m in _VALUE_OPEN.finditer(text):
+        done = _VALUE_DONE[m.group(1)].match(text, m.start(1))
+        if (done is None and (final or m.group(1) != "[")) or (done is not None and m.group(1) != "[" and done.group().endswith("\n")):
+            found.append(m.span())
+    return found
 
 
 def _open_block(module: Any, text: str) -> int | None:
@@ -109,29 +155,36 @@ def _open_block(module: Any, text: str) -> int | None:
     return min(starts, default=None)
 
 
-def _secret_spans(module: Any, text: str) -> list[tuple[int, int]]:
-    found = [(s, _secret_end(text, s, e)) for s, e in module.find_core_spans(text).get("secret", [])]
-    if found:
+def _secret_spans(module: Any, text: str, final: bool = True, tail: int | None = None) -> list[tuple[int, int]]:
+    """Everything to hide because of a secret. ``tail``: offset where the rest of an earlier secret may go on."""
+    hits = [*module.find_core_spans(text).get("secret", []), *_open_values(text, final)]
+    if hits:
         # A key is often written as a pair and only one half has a recognisable form.
-        found += [m.span() for m in _KEYISH.finditer(text)
-                  if any(m.start() - e <= _KEYISH_REACH and s - m.end() <= _KEYISH_REACH for s, e in found)]
+        hits += [m.span() for m in _KEYISH.finditer(text)
+                 if any(m.start() - e <= _KEYISH_REACH and s - m.end() <= _KEYISH_REACH for s, e in hits)]
+    if tail is not None:
+        hits.append((tail, tail))
+    found: list[tuple[int, int]] = []
+    for s, e in sorted(hits):
+        while e > s and text[e - 1] in "\r\n":
+            e -= 1
+        if not found or e > found[-1][1] or s > found[-1][1]:
+            found.append((s, _line_end(text, e, final)))
     return found
 
 
-def _marked_spans(module: Any, text: str) -> list[tuple[int, int, str]]:
+def _marked_spans(module: Any, text: str, final: bool = True, tail: int | None = None) -> list[tuple[int, int, str]]:
     """``(start, end, marker)`` of everything the filter would mask or refuse, in order and not overlapping."""
     spec = module.load_patient_spec()
     result = module._evaluate_text(text, module.PATIENT_WRITE_TIER, spec)
-    if not result["reasons"]:
-        return []
-    secrets = _secret_spans(module, text)
+    secrets = _secret_spans(module, text, final, tail)
     patient: list[tuple[int, int]] = []
     if any(reason != "secret" for reason in result["reasons"]):
         known = module._evaluate_text(text, module.PATIENT_WRITE_TIER, {**spec, module._KNOWN_ONLY: True})
         patient = [(s[0], s[1]) for s in [*result["spans"], *known["spans"]]]
     return [
         (s, e, HIDDEN if any(a < e and s < b for a, b in secrets) else module.PATIENT_MASK)
-        for s, e in module._merge_spans([*secrets, *patient])
+        for s, e in module._merge_spans([*secrets, *patient]) if s < e
     ]
 
 
@@ -159,6 +212,8 @@ def _hide_secrets(module: Any, text: str) -> str:
 
 
 def _safe_text(module: Any, text: str) -> str:
+    if _open_values(text, True):
+        text = _hide_secrets(module, text)
     for _ in range(_MAX_PASSES):
         refused, value = _refused(module, text)
         if not refused:
@@ -173,10 +228,18 @@ def _safe_text(module: Any, text: str) -> str:
 
 
 def _hide_leaves(module: Any, value: Any, key: str = "", path: tuple[str, ...] = ()) -> Any:
+    if isinstance(value, (dict, list, tuple)) and value and module._SECRET_KEY_RE.fullmatch(key):
+        if _refused(module, {key: value})[0]:
+            return HIDDEN  # which parts belong to the secret is not certain
     if isinstance(value, dict):
         return {k: _hide_leaves(module, v, k if isinstance(k, str) else "", (*path, str(k))) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_hide_leaves(module, v, key, path) for v in value]
+        out: list[Any] = []
+        for v in value:
+            # A secret can run on into the next item, as it can into the next line.
+            more = bool(out) and isinstance(out[-1], str) and out[-1].endswith(HIDDEN) and isinstance(v, str) and _continues(v)
+            out.append(HIDDEN if more else _hide_leaves(module, v, key, path))
+        return out
     leaf = module._as_leaf_text(value)
     if not leaf:
         return value
@@ -185,6 +248,14 @@ def _hide_leaves(module: Any, value: Any, key: str = "", path: tuple[str, ...] =
     if module.find_core_spans(module._format_clinical_leaf(list(path), key, hidden)).get("secret"):
         return HIDDEN
     return value if hidden == leaf else hidden
+
+
+def _has_open_value(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_has_open_value(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_open_value(v) for v in value)
+    return isinstance(value, str) and bool(_open_values(value, True))
 
 
 def guard_text(text: Any, path: str = "outbound") -> str:
@@ -209,7 +280,7 @@ def guard_object(value: Any, path: str = "outbound") -> tuple[Any, bool]:
     try:
         with _filter() as module:
             refused, out = _refused(module, value)
-            if refused:
+            if refused or _has_open_value(value):
                 refused, out = _refused(module, _hide_leaves(module, value))
             if refused:
                 raise _Withhold("still refused")
@@ -219,45 +290,44 @@ def guard_object(value: Any, path: str = "outbound") -> tuple[Any, bool]:
     return out, False
 
 
+def guard_field(key: str, value: Any, path: str = "outbound") -> tuple[Any, bool] | None:
+    """``guard_object`` for one field when its name alone can make the value a secret, else None."""
+    module = _load(FILTER_PATH)
+    if isinstance(module, Exception) or not module._SECRET_KEY_RE.fullmatch(key):
+        return None  # (a filter that is not usable is reported when the value itself is checked)
+    safe, withheld = guard_object({key: value}, path)
+    return (None, True) if withheld else (safe[key], False)
+
+
 # --- streams --------------------------------------------------------------------------------------------
 
+# Both count characters as the filter does, without web tags and characters that do not show.
 _CONTEXT = 640  # characters already sent that new text is read together with
 _NAME_REACH = 400  # a number is hidden when a name stands within 240 characters of it; a long name may still be arriving
-_MAX_HELD = 4_000_000
+_MAX_CONTEXT = 100_000  # with more markup than this around those characters the text is withheld
+_MAX_WHOLE = 4_000_000
+_MAX_HELD = 1_000_000
+_BUSY = 2048  # from this length on, text is read again only when it has grown by an eighth
 # Scripts written without spaces: each such character ends the word before it (digits are left out).
 _NO_SPACE = r"\u0e00-\u0e4f\u3001-\u3003\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uff0c\uff1a\uff1b"
 _BREAK = re.compile(rf"[ \t\r\n\f\v{_NO_SPACE}]")
 _NO_SPACE_CHAR = re.compile(rf"[{_NO_SPACE}]")
 _TOKEN = re.compile(rf"</?[A-Za-z][^<>]{{0,300}}(?:>|\Z)|\s+|[{_NO_SPACE}]|[^\s<{_NO_SPACE}]+|<")
-_WS = r"[\s\u00a0\u2000-\u200a\u202f\u3000]"
-_SECRET_NAME = r"(?:key|key[_-]?id|token|password|pass[ _-]?phrase|passwd|pwd|secret|passcode|pin(?:[ \t]+(?:code|number|no\.?))?)"
 _SECRET_NEAR = re.compile(rf"{_SECRET_NAME}|bearer|authorization|basic|://", re.IGNORECASE)
-# A quoted or bracketed value after such a name can hold spaces, so it is not complete until it is closed.
-_VALUE_OPEN = re.compile(rf"{_SECRET_NAME}(?:\\?[\"'])?(?:{_WS}|is\b|[:=#])+(\\?[\"']|\[)", re.IGNORECASE)
-_VALUE_DONE = {
-    '\\"': re.compile(r'\\"[^"\\\n]*(?:\\"|\n)'),
-    "\\'": re.compile(r"\\'[^'\\\n]*(?:\\'|\n)"),
-    '"': re.compile(r'"(?:[^"\\\n]|\\.)*["\n]'),
-    "'": re.compile(r"'(?:[^'\\\n]|\\.)*['\n]"),
-    "[": re.compile(r"\[(?:[^\]\n]{0,64}[\]\n]|[^\]\n]{65})"),
-}
-
-
 _TAG_OPEN = re.compile(r"</?[A-Za-z][^<>]{0,300}")
 _PLAIN_WORD = re.compile(r"[A-Za-z]{3}")
 
 
 def _number_start(text: str, end: int) -> int:
-    """Start of the digits (possibly in groups, or with web tags between) that run up to ``end``."""
-    low = max(0, end - 2000)
-    tag = text.rfind("<", low, end)
+    """Start of the digits (possibly in groups) that run up to ``end``. Reads a view without web tags."""
+    tag = text.rfind("<", max(0, end - 400), end)
     if tag >= 0 and _TAG_OPEN.fullmatch(text, tag, end):
         inner = _number_start(text, tag)  # the end is inside a tag: do digits run up to it?
         return inner if inner < tag else end
     if _PLAIN_WORD.match(text, end):  # the word being written cannot be part of a number
         return end
     start, walked = end, 0
-    for token in reversed(list(_TOKEN.finditer(text, low, end))):
+    for token in reversed(list(_TOKEN.finditer(text, max(0, end - 2000), end))):
         word = token.group()
         if word[0] == "<" and len(word) > 1:
             continue
@@ -268,6 +338,34 @@ def _number_start(text: str, end: int) -> int:
         if digits or (start < end and word.isalpha()):  # a letter in front belongs to the number
             start = token.start()
     return start
+
+
+def _visible_number_start(module: Any, text: str, end: int) -> int:
+    start = _number_start(text, end)
+    for view in (module._web_text_view(text), module._hidden_text_view(text)):
+        if view is not None:
+            chars, index_map = view[0], view[1]
+            at = bisect.bisect_left(index_map, end)
+            first = _number_start(chars, at)
+            if first < at:
+                start = min(start, index_map[first])
+    return start
+
+
+def _tail_start(module: Any, text: str, count: int) -> int:
+    """Offset from which ``text`` still holds its last ``count`` characters in every way the filter reads it."""
+    start = max(0, len(text) - count)
+    for chars, index_map, *_ in module._paperclip_views(text) if start else ():
+        if index_map is not None:
+            start = min(start, index_map[-count] if len(chars) > count else 0)
+    return start
+
+
+def _tail(module: Any, text: str) -> str:
+    tail = text[_tail_start(module, text, _CONTEXT):]
+    if len(tail) > _MAX_CONTEXT:
+        raise _Withhold("too much markup")
+    return tail
 
 
 class StreamGuard:
@@ -289,6 +387,8 @@ class StreamGuard:
         self._sent_raw = ""  # the end of the original text already released, and what the reader saw of it
         self._sent = ""
         self._ready = 0  # nothing in held after this offset can be released yet
+        self._running_on = False  # the text released last ended in a secret that the next text may continue
+        self._wait_for = 0  # length of held before it is read again
 
     def feed(self, chunk: str) -> str:
         if self.closed or not chunk:
@@ -296,9 +396,11 @@ class StreamGuard:
         offset = len(self.held)
         self.held += chunk
         cut = self._last_break(chunk, offset)
-        if cut <= self._ready and len(self.held) <= _MAX_HELD:
+        if cut <= self._ready and len(self.held) <= _MAX_WHOLE:
             return ""
         self._ready = max(cut, self._ready)
+        if len(self.held) < self._wait_for:
+            return ""
         return self._release(final=False)
 
     def finish(self) -> str:
@@ -309,6 +411,14 @@ class StreamGuard:
             return ""
         self.held += value
         return self._release(final=True)
+
+    def check(self, value: str) -> str:
+        """``value`` as it may be sent after the text so far, which it does not add to."""
+        if self.closed:
+            return WITHHELD_NOTICE if value else ""
+        after = copy.copy(self)
+        after.held = ""
+        return after.feed_whole(value)
 
     def _last_break(self, chunk: str, offset: int) -> int:
         before = self._sent_raw[-200:] + self.held
@@ -330,8 +440,8 @@ class StreamGuard:
             return WITHHELD_NOTICE
 
     def _release_checked(self, module: Any, final: bool) -> str:
-        if len(self.held) > _MAX_HELD:
-            raise _Withhold("too much held")
+        if len(self.held) > _MAX_WHOLE:
+            raise _Withhold("too much text")
         base = len(self._sent_raw)
         text = self._sent_raw + self.held
         block = _open_block(module, text)
@@ -339,31 +449,43 @@ class StreamGuard:
             stop = len(text) if block is None else max(block, base)
         else:
             stop = self._hold_from(module, text, base, base + self._ready, block)
-        if stop <= base and not (final and block is not None):
-            return ""
-        spans = _marked_spans(module, text)
+            if stop <= base:
+                self._keep(text, base)
+                return ""
+        spans = _marked_spans(module, text, final, base if self._running_on else None)
         if not final:
+            # A secret whose end has not been seen: wait for it.
+            stop = min([stop, *(max(base, s) for s, e, _ in spans if e == len(text))])
             moved = True
             while moved:  # never cut through something that is hidden
                 inside = [max(base, s) for s, e, _ in spans if s < stop < e]
                 moved = bool(inside) and min(inside) < stop
                 stop = min([stop, *inside])
             if stop <= base:
+                self._keep(text, base)
                 return ""
         out = self._recheck(module, _render(text, spans, base, stop))
-        self._sent_raw = text[:stop][-_CONTEXT:]
-        self._sent = (self._sent + out)[-_CONTEXT:]
+        self._running_on = final and any(e == len(text) and marker == HIDDEN for _, e, marker in spans)
+        self._sent_raw = _tail(module, text[:stop])
+        self._sent = _tail(module, self._sent + out)
         self._ready = max(0, base + self._ready - stop)
-        self.held = text[stop:]
+        self._keep(text, stop)
         if final and block is not None:
             _log_withheld(self.path, _Withhold())
             self.closed, self.held = True, ""
             return out + WITHHELD_NOTICE
         return out
 
+    def _keep(self, text: str, start: int) -> None:
+        self.held = text[start:]
+        if len(self.held) > _MAX_HELD:
+            raise _Withhold("too much held")
+        size = len(self._sent_raw) + len(self.held)
+        self._wait_for = len(self.held) + size // 8 if size >= _BUSY else 0
+
     def _hold_from(self, module: Any, text: str, base: int, stop: int, block: int | None) -> int:
         """Offset up to which later text can no longer change what is hidden."""
-        stop = _number_start(text, stop)
+        stop = _visible_number_start(module, text, stop)
         if block is not None:
             stop = min(stop, block)
         for m in _VALUE_OPEN.finditer(text, max(0, base - 200)):
@@ -376,7 +498,8 @@ class StreamGuard:
             for view in module._paperclip_views(text):
                 bare, labelled = module._identifier_spans(compiled, view, text)
                 numbers += [tuple(sp[:2]) for sp in module._map_view_spans(bare + labelled, view, len(text))]
-            stop = min([stop, *(s for s, e in numbers if e > base and e + _NAME_REACH > len(text))])
+            near = _tail_start(module, text, _NAME_REACH)
+            stop = min([stop, *(s for s, e in numbers if e > max(base, near))])
         return max(base, stop)
 
     def _recheck(self, module: Any, out: str) -> str:

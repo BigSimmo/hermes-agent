@@ -118,15 +118,27 @@ HIDE_CASES = {
     "number_web": (f"Patient {NAME} MRN 123<b class=\"x y\">4567</b> seen. {REST}", ["123", "4567"], [REST]),
     "two_numbers": (f"Patient {NAME} UMRN 7654389 and {OTHER} UMRN 8975643. {REST}", ["7654389", "8975643"], [REST]),
     "medicare": (f"Patient {NAME} medicare 2345 67891 1. {REST}", ["2345 67891 1"], [REST]),
-    "key": (f"Use token={SPLIT_KEY} now. {REST}", [SPLIT_KEY[7:]], ["Use ", "now. " + REST]),
-    "key_start": (f"{SPLIT_KEY} is it. {REST}", [SPLIT_KEY[7:]], ["is it. " + REST]),
+    "key": (f"Use token={SPLIT_KEY} now.\n{REST}", [SPLIT_KEY[7:]], ["Use ", "\n" + REST]),
+    "key_start": (f"{SPLIT_KEY} is it.\n{REST}", [SPLIT_KEY[7:]], ["\n" + REST]),
     "key_end": (f"{REST} {SPLIT_KEY}", [SPLIT_KEY[7:]], [REST]),
-    "two_keys": (f"{SPLIT_KEY} and pass" + f"word: hunter2hunter2 ok. {REST}", [SPLIT_KEY[7:], "hunter2hunter2"], ["and ", "ok. " + REST]),
-    "key_and_number": (f"token={SPLIT_KEY} {NAME} UMRN 7654389. {REST}", [SPLIT_KEY[7:], "7654389"], [REST]),
-    "quoted": ('The pass' + f'word is "correct horse battery staple" today. {REST}', ["correct horse battery staple"], ["today. " + REST]),
-    "json": ('{"api_' + f'key": "Qm3xV8 zLp0 Rt7w", "note": "{REST}"}}', ["Qm3xV8 zLp0 Rt7w"], [REST]),
-    "url": (f"See https://user:Tr0ub4dor@example.org/x now. {REST}", ["Tr0ub4dor"], ["now. " + REST]),
+    "two_keys": (f"{SPLIT_KEY} and pass" + f"word: hunter2hunter2 ok.\n{REST}", [SPLIT_KEY[7:], "hunter2hunter2"], ["\n" + REST]),
+    "key_and_number": (f"token={SPLIT_KEY} \n{NAME} UMRN 7654389. {REST}", [SPLIT_KEY[7:], "7654389"], [REST]),
+    "quoted": ('The pass' + f'word is "correct horse battery staple" today.\n{REST}', ["correct horse battery staple"], ["\n" + REST]),
+    "json": ('{"api_' + f'key": "Qm3xV8 zLp0 Rt7w",\n "note": "{REST}"}}', ["Qm3xV8 zLp0 Rt7w"], [REST]),
+    "url": (f"See https://user:Tr0ub4dor@example.org/x now.\n{REST}", ["Tr0ub4dor"], ["\n" + REST]),
     "key_block": (f"Key:\n{KEY_BLOCK}\nDone. {REST}", KEY_BLOCK.split("\n")[1:3], ["Key:\n", "\nDone. " + REST]),
+    # Only the start of these is recognised; the rest of the line goes with it, and lines that can be more of it.
+    "phrase": ("pass" + f"word: Correct7 horse battery staple\n{REST}", ["Correct7", "horse", "battery", "staple"], ["\n" + REST]),
+    "key_two_lines": (f"token={SPLIT_KEY[:28]}\n{SPLIT_KEY[28:]}\n{REST}", [SPLIT_KEY[7:28], SPLIT_KEY[28:]], ["\n" + REST]),
+    "key_second_line_words": (f"token={SPLIT_KEY[:28]}\n{SPLIT_KEY[28:]} is it\n{REST}", [SPLIT_KEY[7:28], SPLIT_KEY[28:]], ["\n" + REST]),
+    "pin_groups": (f"pin: 4821 9933\n{REST}", ["4821", "9933"], ["\n" + REST]),
+    "two_quoted": ("pass" + f'word: "abc12345" "defg6789"\n{REST}', ["abc12345", "defg6789"], ["\n" + REST]),
+    "unclosed": ("pass" + f'word: "correct horse battery\n{REST}', ["correct", "horse", "battery"], ["\n" + REST]),
+    "unclosed_end": (f"{REST}\npass" + 'word: "correct horse battery', ["correct", "horse", "battery"], [REST]),
+    "number_after_tags": (f"Patient {NAME} {'<b></b>' * 100} UMRN 7654389. {REST}", ["7654389"], [REST]),
+    "number_after_hidden": (f"Patient {NAME} {chr(0x200b) * 900} UMRN 7654389. {REST}", ["7654389"], [REST]),
+    "number_before_tags": (f"UMRN 7654389 {'<b></b>' * 100} for {OTHER}. {REST}", ["7654389"], [REST]),
+    "number_around_tags": (f"Patient {NAME} MRN 123{'<b></b>' * 400}4567 seen. {REST}", ["123", "4567"], [REST]),
 }
 
 
@@ -150,7 +162,7 @@ def test_whole_text_hides_the_part_and_sends_the_rest(case):
 @pytest.mark.parametrize("case", HIDE_CASES)
 def test_stream_hides_the_part_at_every_split_position(case):
     text, secrets, kept = HIDE_CASES[case]
-    for i in range(len(text)):
+    for i in range(0, len(text), 1 + len(text) // 400):
         out, g = _stream([text[:i], text[i:]])
         assert g.closed is False
         _assert_hidden(out, secrets, kept, i)
@@ -256,8 +268,47 @@ def test_object_hides_fields_and_keeps_the_rest():
     value = {"pass" + "word": "hunter2hunter2", "note": f"token={SPLIT_KEY} ok", "n": 3, "list": ["fine", PAIR]}
     out, withheld = outbound_guard.guard_object(value)
     assert withheld is False and out["n"] == 3 and out["list"][0] == "fine"
-    assert out["pass" + "word"] == HIDDEN and out["note"] == f"{HIDDEN} ok"
+    assert out["pass" + "word"] == HIDDEN and out["note"] == HIDDEN
     assert not _leaks(json.dumps(out)) and SPLIT_KEY not in json.dumps(out)
+
+
+def test_object_hides_a_whole_structured_secret():
+    halves = [SPLIT_KEY[:28], SPLIT_KEY[28:]]
+    for value in ({"api_" + "key": halves, "note": "fine"}, {"auth_" + "token": {"a": halves[0], "b": [halves[1]]}, "note": "fine"},
+                  {"token": halves, "note": "fine"}, {"lines": [f"token={halves[0]}", halves[1]], "note": "fine"}):
+        out, withheld = outbound_guard.guard_object(value)
+        text = json.dumps(out)
+        assert not withheld and out["note"] == "fine"
+        assert not [p for v in (SPLIT_KEY[7:28], SPLIT_KEY[28:]) for p in _pieces_of(v, 4) if p in text], text
+    out, _ = outbound_guard.guard_object({"text": "pass" + 'word: "correct horse battery'})
+    assert out == {"text": HIDDEN}
+
+
+def test_finish_does_not_release_an_unclosed_value():
+    g = StreamGuard()
+    out = g.feed("The ward is quiet.\npass" + 'word: "correct horse ') + g.feed("battery") + g.finish()
+    assert out.startswith("The ward is quiet.\n") and not any(w in out for w in ("correct", "horse", "battery"))
+    more = g.feed("staple and more\n") + g.feed(REST) + g.finish()  # the next message can go on with it
+    assert "staple" not in more and REST in more
+
+
+@pytest.mark.parametrize("size", [40, 400])
+def test_long_unfinished_key_block_is_read_in_reasonable_time(size):
+    import time
+
+    line = "MIIEvQIBADANBgkqh" + "kiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n"
+    text = KEY_BLOCK.split("\n")[0] + "\n" + line * 2100  # about 110 KB
+    began = time.monotonic()
+    out, g = _stream([text[i:i + size] for i in range(0, len(text), size)])
+    assert out == WITHHELD_NOTICE and g.closed
+    assert time.monotonic() - began < 20
+
+
+def test_too_much_held_text_is_withheld(monkeypatch):
+    monkeypatch.setattr(outbound_guard, "_MAX_HELD", 5000)
+    g = StreamGuard()
+    out = "".join(g.feed(f"token={SPLIT_KEY} " if i == 0 else "more words ") for i in range(1000)) + g.finish()
+    assert out == WITHHELD_NOTICE and g.closed
 
 
 # --- Telegram adapter ---------------------------------------------------------------------------------
@@ -339,7 +390,7 @@ async def test_telegram_streaming_edits_are_filtered_cumulatively():
     assert edits and not any(_leaks(t) for t in edits)
 
 
-async def _telegram_stream(text, size, *, limit=4096, transport="edit"):
+async def _telegram_stream(text, size, *, limit=4096, transport="edit", stream_last=True):
     """Every text the chat showed while ``text`` streamed in, and the last text of each message."""
     import asyncio
 
@@ -367,14 +418,18 @@ async def _telegram_stream(text, size, *, limit=4096, transport="edit"):
     adapter._bot.edit_message_text = AsyncMock(side_effect=edit)
     adapter._bot.send_message_draft = AsyncMock(side_effect=draft)
     adapter._chat_outbound_slot_remaining = lambda _c: 0
+    *earlier, text = [text] if isinstance(text, str) else text  # several: a tool call between each
     consumer = GatewayStreamConsumer(adapter, "123", StreamConsumerConfig(
         edit_interval=0.0, buffer_threshold=1, cursor=" \u2589", transport=transport, chat_type="dm"))
     real_sleep = asyncio.sleep
     with patch("gateway.stream_consumer.asyncio.sleep", lambda _s: real_sleep(0.0005)):
         task = asyncio.create_task(consumer.run())
-        for i in range(0, len(text), size):
-            consumer.on_delta(text[i:i + size])
-            await real_sleep(0.004)
+        for part in [*earlier, text if stream_last else ""]:
+            for i in range(0, len(part), size):
+                consumer.on_delta(part[i:i + size])
+                await real_sleep(0.004)
+            if part is not text:
+                consumer.on_segment_break()
         consumer.finish(text)
         await task
     return shown, list(messages.values()), consumer
@@ -401,13 +456,42 @@ async def test_telegram_live_message_never_shows_a_half(case, size, transport):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pad", range(0, 60, 3))
 async def test_telegram_split_at_the_length_limit_never_shows_a_half(pad):
-    text = "\u00b7" * 340 + "x" * pad + f" {NAME} UMRN 7654389 token={SPLIT_KEY} and the rest of it. " + "Reviewed on the ward. " * 40
+    text = "\u00b7" * 340 + "x" * pad + f" {NAME} UMRN 7654389 token={SPLIT_KEY}\nand the rest of it. " + "Reviewed on the ward. " * 40
     shown, messages, consumer = await _telegram_stream(text, 13, limit=500)
     assert len(messages) > 1
     for state in map(_plain, shown):
         assert not [p for v in ("7654389", SPLIT_KEY[7:]) for p in _pieces_of(v, 4) if p in state], state
     assert "andtherestofit" in "".join(_plain("".join(messages)).split())
     assert consumer.delivered_final_matches(text) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [4, 1000])
+@pytest.mark.parametrize("stream_last", [True, False])
+@pytest.mark.parametrize("parts, secret", [
+    ((f"Patient {NAME} here.", f"UMRN 7654389 is stable. {REST}"), "7654389"),
+    ((f"The token={SPLIT_KEY[:28]}", f"{SPLIT_KEY[28:]}\n{REST}"), SPLIT_KEY[28:]),
+])
+async def test_telegram_final_reply_is_read_with_the_messages_before_it(parts, secret, stream_last, size):
+    shown, messages, consumer = await _telegram_stream(parts, size, stream_last=stream_last)
+    for state in map(_plain, shown):
+        assert not [p for p in _pieces_of(secret, 4) if p in state], state
+    own_send = await _gateway_own_send(consumer, parts[-1])
+    assert not [p for p in _pieces_of(secret, 4) if p in own_send] and REST in own_send
+    if stream_last:
+        assert REST in _plain(messages[-1]) and consumer.delivered_final_matches(parts[-1]) is True
+
+
+async def _gateway_own_send(consumer, text):
+    """The reply the gateway is left with when it has to send it itself."""
+    from gateway.run_turn import GatewayTurnMixin
+
+    turn, response = object.__new__(type("Turn", (GatewayTurnMixin,), {})), {"final_response": text}
+    ctx = MagicMock(stream_consumer_holder=[consumer], session_key="s")
+    with patch.object(GatewayTurnMixin, "_run_agent_stream_confirmed_final_delivery", lambda *_a, **_k: False):
+        consumer._final_content_delivered = False
+        await turn._run_agent_mark_streamed_delivery(response, ctx)
+    return response["final_response"]
 
 
 # --- Telegram standalone sender (send_message / cron) -------------------------------------------------

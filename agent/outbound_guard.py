@@ -93,16 +93,18 @@ def guard_object(value: Any, path: str = "outbound") -> tuple[Any, bool]:
 class StreamGuard:
     """Cumulative guard for a text stream whose chunks may split an identifier.
 
-    Keeps the trailing ``window`` characters of everything seen and checks each new chunk together
-    with that tail, so an identifier or name+number pair split across chunks is still caught. When a
-    cross-chunk hit appears the chunk is replaced by the notice and the stream stays closed (nothing
-    further is released). Only text the filter allows alone (never a restricted pair) can precede a hit.
+    Keeps the trailing ``window`` characters of both the raw input and masked output seen so far,
+    and checks each new chunk together with those tails, so an identifier or name+number pair split
+    across chunks is still caught even after an earlier chunk was masked. When a cross-chunk hit
+    appears the chunk is replaced by the notice and the stream stays closed (nothing further is
+    released).
     """
 
     def __init__(self, *, path: str = "stream", window: int = 512) -> None:
         self.path = path
         self.window = window
         self._tail = ""
+        self._raw_tail = ""
         self.closed = False
 
     def feed(self, chunk: str) -> str:
@@ -111,16 +113,36 @@ class StreamGuard:
         if not chunk:
             return chunk
         safe = guard_text(chunk, path=self.path)
-        combined = guard_text(self._tail + chunk, path=self.path)
-        if safe != chunk or combined != self._tail + chunk:
-            # Masked or withheld on its own, or only restricted once joined to earlier chunks.
-            if safe == chunk:
+        if safe == WITHHELD_NOTICE and chunk != WITHHELD_NOTICE:
+            self.closed = True
+            return WITHHELD_NOTICE
+        raw_joined = self._raw_tail + chunk
+        combined_raw = guard_text(raw_joined, path=self.path)
+        if self._raw_tail == self._tail:
+            if safe != chunk or combined_raw != self._tail + chunk:
+                # Masked on its own, or only restricted once joined to earlier chunks.
+                # Close and withhold if the joined stream is withheld or if joining the tail with
+                # the individually-masked chunk still reveals a cross-chunk hit.
+                if (
+                    safe == chunk
+                    or combined_raw == WITHHELD_NOTICE
+                    or combined_raw != self._tail + safe
+                    or guard_text(self._tail + safe, path=self.path) != self._tail + safe
+                ):
+                    self.closed = True
+                    return WITHHELD_NOTICE
+        else:
+            # A prior chunk in the window was masked, so compare combined raw text against the
+            # masked raw tail + individually-masked chunk (and verify the emitted tail stays clean).
+            prev_raw = guard_text(self._raw_tail, path=self.path)
+            if (
+                prev_raw == WITHHELD_NOTICE
+                or combined_raw == WITHHELD_NOTICE
+                or combined_raw != prev_raw + safe
+                or guard_text(self._tail + safe, path=self.path) != self._tail + safe
+            ):
                 self.closed = True
                 return WITHHELD_NOTICE
-            if safe == WITHHELD_NOTICE:
-                self.closed = True
-            else:
-                self._tail = (self._tail + safe)[-self.window:]
-            return safe
-        self._tail = (self._tail + chunk)[-self.window:]
-        return chunk
+        self._tail = (self._tail + safe)[-self.window:]
+        self._raw_tail = raw_joined[-self.window:]
+        return safe

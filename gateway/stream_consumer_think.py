@@ -26,7 +26,8 @@ class StreamThinkFilterMixin:
 
         Prose that merely *mentions* a tag must not trigger.
         """
-        acc_boundary = not self._accumulated or self._accumulated.endswith("\n")
+        shown = (self._outbound.held if self._outbound is not None else "") or self._accumulated
+        acc_boundary = not shown or shown.endswith("\n")
         if idx == 0:
             return acc_boundary
         preceding = buf[:idx]

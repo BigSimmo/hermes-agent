@@ -468,7 +468,9 @@ async def test_dm_table_stream_persists_through_send_rich_message():
 
     adapter._bot.send_message_draft.assert_awaited()
     draft_kwargs = adapter._bot.send_message_draft.call_args.kwargs
-    assert draft_kwargs["text"] == RICH_CONTENT
+    # The word still being written is held back until the reply ends (outbound guard).
+    assert draft_kwargs["text"] == RICH_CONTENT[:len(draft_kwargs["text"])]
+    assert len(RICH_CONTENT.removeprefix(draft_kwargs["text"]).split()) <= 6
     assert "parse_mode" not in draft_kwargs
     rich_endpoints = [call.args[0] for call in adapter._bot.do_api_request.await_args_list]
     assert rich_endpoints == ["sendRichMessage"]
@@ -538,7 +540,9 @@ async def test_dm_topic_table_stream_uses_send_rich_message():
 
     adapter._bot.send_message_draft.assert_awaited()
     draft_kwargs = adapter._bot.send_message_draft.call_args.kwargs
-    assert draft_kwargs["text"] == TOPIC_TABLE
+    # The word still being written is held back until the reply ends (outbound guard).
+    assert draft_kwargs["text"] == TOPIC_TABLE[:len(draft_kwargs["text"])]
+    assert len(TOPIC_TABLE.removeprefix(draft_kwargs["text"]).split()) <= 6
     assert draft_kwargs["message_thread_id"] == 20189
     rich_endpoints = [call.args[0] for call in adapter._bot.do_api_request.await_args_list]
     # Invariant, not a frozen call list: the persistent final goes through

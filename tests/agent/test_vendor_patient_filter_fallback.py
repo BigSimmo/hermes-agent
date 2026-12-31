@@ -118,7 +118,7 @@ def test_vendored_filter_exposes_updated_helpers_and_blocks_vendor_tokens_and_ph
     for sample in (synth_google_oauth, synth_tg_bot_token, synth_cf_header):
         res = mod.redact_object_patient_data(f"debug {sample}")
         assert res["blocked"] is True
-        assert outbound_guard.guard_text(f"debug {sample}") == outbound_guard.WITHHELD_NOTICE
+        assert outbound_guard.guard_text(f"debug {sample}") == f"debug {outbound_guard.HIDDEN}"
 
     masked = outbound_guard.guard_text(SYNTH_PHI)
     assert SYNTH_NAME not in masked

@@ -1223,11 +1223,14 @@ class GatewayBusySessionMixin:
         return "reject", None
 
     async def _handle_pause_command(self, event: MessageEvent):
-        """`/pause [reason]` engages the global emergency stop; `/pause off` lifts it (the estop gate
-        lets slash commands through while paused so messaging-only operators are never locked out)."""
+        """`/pause [reason]` engages the global emergency stop; `/pause off` lifts it. `/pause stop` means
+        the same as a bare `/pause`, never a lift. (The estop gate lets slash commands through while paused
+        so messaging-only operators are never locked out.)"""
         from agent import estop
         args = (event.get_command_args() or "").strip()
-        if args.lower() in {"off", "resume", "stop", "disengage"}:
+        if args.lower() == "stop":
+            args = ""
+        if args.lower() in {"off", "resume", "disengage"}:
             if estop.disengage():
                 return t("gateway.pause.resumed")
             return estop.paused_reply() or t("gateway.pause.not_paused")  # A stop file may be stuck.

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,13 @@ def _digits(text: str) -> str:
     return "".join(ch for ch in text if ch.isdigit())
 
 
+_SEP = r"[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]"  # what the filter allows between the digits of one number
+# A complete number (exactly seven digits, written together), then a lone digit after a space or dash: "1234567 2 weeks".
+_NUMBER_THEN_DIGIT = re.compile(
+    rf"(?<!\d)(?<!\d{_SEP})(?<!\d{_SEP}{{2}})(?<!\d{_SEP}{{3}})(\d{{7}}){_SEP}{{1,3}}(\d)(?!\d)"
+)
+
+
 class StreamGuard:
     """Cumulative guard for a text stream whose chunks may split an identifier.
 
@@ -101,7 +109,8 @@ class StreamGuard:
     and checks each new chunk together with those tails, so an identifier or name+number pair split
     across chunks is still caught even after an earlier chunk was masked. When a cross-chunk hit
     appears the chunk is replaced by the notice and the stream stays closed (nothing further is
-    released). A name on its own near an already-masked number is not a hit. Nothing is held back,
+    released). A name on its own near an already-masked number is not a hit, nor is a lone digit
+    written after a complete one ("1234567 2 weeks"). Nothing is held back,
     so the part of a split number or key sent before the hit is recognised has already gone out.
     """
 
@@ -110,6 +119,7 @@ class StreamGuard:
         self.window = window
         self._tail = ""
         self._raw_tail = ""
+        self._masked_tail: str | None = ""  # the filter's result for _raw_tail; None when not known
         self.closed = False
 
     def feed(self, chunk: str) -> str:
@@ -128,14 +138,26 @@ class StreamGuard:
             # Something in the window is masked or restricted. Stop only if the joined raw text is
             # withheld, joining masks digits that would otherwise go out (a split number), or what the
             # reader would hold is itself restricted. A name whose number is already masked passes.
-            prev_raw = guard_text(self._raw_tail, path=self.path)
+            if self._masked_tail is None:
+                self._masked_tail = guard_text(self._raw_tail, path=self.path)
             if (
                 combined_raw == WITHHELD_NOTICE
-                or _digits(combined_raw) != _digits(prev_raw + safe)
+                or (
+                    _digits(combined_raw) != _digits(self._masked_tail + safe)
+                    and self._splits_number(raw_joined, safe)
+                )
                 or guard_text(emitted, path=self.path) != emitted
             ):
                 self.closed = True
                 return WITHHELD_NOTICE
-        self._tail = emitted[-self.window:]
-        self._raw_tail = raw_joined[-self.window:]
+        self._tail, self._raw_tail, self._masked_tail = emitted, raw_joined, combined_raw
+        if len(raw_joined) > self.window * 5 // 4:  # cut back now and then: each cut costs one more filter run
+            self._tail, self._raw_tail, self._masked_tail = emitted[-self.window:], raw_joined[-self.window:], None
         return safe
+
+    def _splits_number(self, raw_joined: str, safe: str) -> bool:
+        """Whether joining still masks other digits once a lone digit after a complete number is read as separate."""
+        before, after = (
+            guard_text(_NUMBER_THEN_DIGIT.sub(r"\1. \2", text), path=self.path) for text in (self._raw_tail, raw_joined)
+        )
+        return _digits(after) != _digits(before + safe)

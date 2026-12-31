@@ -194,6 +194,28 @@ def test_stream_guard_one_character_chunks():
     assert g.closed is False
 
 
+@pytest.mark.parametrize("tail", [
+    [" 2 weeks"], [" 1"], [" 8 beds"], [" - ", "2"], ["-", "2", " weeks"], [" 2", "0 mg"], [" ", "3", "00 mg nocte"], [" 2", "-3 weeks"],
+])
+def test_stream_guard_lone_digit_after_complete_masked_number_continues(tail):
+    g = StreamGuard()
+    assert "1234567" not in g.feed(f"Patient {NAME} UMRN 1234567")
+    assert [g.feed(c) for c in tail] == tail
+    assert g.feed(" Olanzapine continues.") == " Olanzapine continues."
+    assert g.closed is False
+
+
+@pytest.mark.parametrize("parts", [
+    ["123456", "7"], ["1234 ", "567"], ["12-34-56", "-7"], ["12 34 56 7", " 8"], ["1234567", "8"], ["123456", " 7"], ["123", "4567 2 weeks"],
+    ["G123456", "7"],
+])
+def test_stream_guard_split_or_ambiguous_number_still_stops(parts):
+    g = StreamGuard()
+    out = "".join(g.feed(c) for c in [f"Patient {NAME} UMRN {parts[0]}", *parts[1:]])
+    assert g.closed is True
+    assert out.endswith(WITHHELD_NOTICE)
+
+
 def test_stream_guard_masked_tail_catches_second_patient_umrn_and_trailing_digit():
     other = "Ja" + "ne Do" + "e"
     for head, tail, leaked in (

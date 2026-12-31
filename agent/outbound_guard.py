@@ -95,7 +95,7 @@ def _digits(text: str) -> str:
     return "".join(ch for ch in text if ch.isdigit())
 
 
-_SEP = r"[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]"  # what the filter allows between the digits of one number
+_SEP = r"[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2015\u2212-]"  # what the filter allows between the digits of one number
 # Digits written as one number, possibly in groups: "1234567", "12-34-567", "123456 2".
 _DIGIT_GROUPS = re.compile(rf"\d(?:{_SEP}{{0,3}}\d)+")
 _GROUP_GAP = re.compile(rf"{_SEP}+")

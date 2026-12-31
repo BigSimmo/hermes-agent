@@ -195,7 +195,7 @@ def test_stream_guard_one_character_chunks():
 
 
 @pytest.mark.parametrize("tail", [
-    [" 2 weeks"], [" 1"], [" 8 beds"], [" - ", "2"], ["-", "2", " weeks"], [" 2", "0 mg"], [" ", "3", "00 mg nocte"], [" 2", "-3 weeks"],
+    [" 2 weeks"], [" \u2014 2 weeks"], [" 1"], [" 8 beds"], [" - ", "2"], ["-", "2", " weeks"], [" 2", "0 mg"], [" ", "3", "00 mg nocte"], [" 2", "-3 weeks"],
 ])
 def test_stream_guard_lone_digit_after_complete_masked_number_continues(tail):
     g = StreamGuard()

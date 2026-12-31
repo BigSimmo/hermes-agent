@@ -20,7 +20,7 @@ vi.mock('@/hermes', async importOriginal => ({
 
 import { $pluginDecisions, $pluginRecords, dropPlugin, patchPlugin, publishPlugin } from '@/contrib/plugins-store'
 import { queryClient } from '@/lib/query-client'
-import { $notifications } from '@/store/notifications'
+import { $notifications, clearNotifications } from '@/store/notifications'
 import {
   $pluginInstallRequest,
   closePluginInstallRequest,
@@ -102,6 +102,9 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   closePluginInstallRequest()
+  // A toast arms an auto-dismiss timer; left running, it fires after this file's jsdom
+  // window is gone and vitest reports "window is not defined" as an unhandled error.
+  clearNotifications()
   vi.unstubAllGlobals()
 })
 
@@ -546,7 +549,7 @@ describe('Unified package desktop half on a local backend', () => {
     // refuses to publish the desktop half, and the dialog must say so instead of "installed".
     const reason = 'The desktop plugin contains a symbolic link (asset.txt); it is not installed.'
     const reconcileDesktopPluginsReport = vi.fn(async () => ({ published: [], refused: [{ name: 'pkg', reason }] }))
-    $notifications.set([])
+    clearNotifications()
     probePluginRepo.mockResolvedValue({ ok: true, agent: true, agentName: 'pkg', desktop: true, warnings: [] })
     requestGateway.mockImplementation(async (method, params) =>
       method === 'plugins.manage' && params?.action === 'install'
